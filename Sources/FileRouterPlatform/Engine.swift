@@ -115,12 +115,9 @@ public struct Engine: Sendable {
         let initial = (try? snapshots.load(SnapshotStore.initialID).entries) ?? current
         let changes = Desired.changes(
             current: current, desired: desired, managedBefore: managed, initial: initial,
-            isAlreadyEffective: { key, app in
-                // Every extension must already open with the app. Apps often declare only some
-                // extensions of a type (Zed: .cpp but not .cxx), and those still need an entry.
-                guard let exts = desired.extensions[key], !exts.isEmpty else { return false }
-                return exts.allSatisfy { actual[$0] == app.lowercased() }
-            })
+            // Always save an entry for a chosen app, even if macOS already picks it on its own.
+            // Without an entry, installing another app (Keynote, Xcode) can quietly take the type over.
+            isAlreadyEffective: { _, _ in false })
         return PlannedApply(
             changes: changes, desired: desired, managedBefore: managed, managedAfter: Set(desired.handlers.keys))
     }

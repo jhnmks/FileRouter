@@ -50,19 +50,67 @@ private struct ReviewView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
+        let switching = model.switchingChanges
+        let lockIns = model.lockInChanges
         let count = model.changes.count
+        let settings = model.settingChanges
+        let subtitle: String = {
+            var parts: [String] = []
+            if !switching.isEmpty {
+                parts.append("\(switching.count) file type\(switching.count == 1 ? "" : "s") will open in a different app.")
+            }
+            if !lockIns.isEmpty {
+                parts.append("\(lockIns.count) already open\(lockIns.count == 1 ? "s" : "") in the app you chose and will be locked in.")
+            }
+            return parts.isEmpty
+                ? "Your choices change, but no file opens in a different app. Applying saves them."
+                : parts.joined(separator: " ")
+        }()
         VStack(spacing: 0) {
             SheetHeader(
                 symbol: "list.bullet.rectangle.portrait", tint: .accentColor, title: "Review Changes",
-                subtitle: count == 0
-                    ? "Only FileRouter's own settings change. No file types are affected."
-                    : "\(count) file type\(count == 1 ? "" : "s") will open in a different app.")
-            if count > 0 {
-                Divider()
-                List(model.changes) { row in ChangeRowView(row: row) }
-                    .listStyle(.inset)
-                    .frame(minHeight: 380, maxHeight: .infinity)
-                .layoutPriority(1)  // the list fills the sheet before the bottom spacer gets any room
+                subtitle: subtitle)
+            Divider()
+            List {
+                if !switching.isEmpty {
+                    Section("Will open in a different app") {
+                        ForEach(switching) { row in ChangeRowView(row: row) }
+                    }
+                }
+                if !lockIns.isEmpty {
+                    Section("Already open in the app you chose · will be locked in") {
+                        ForEach(lockIns) { row in ChangeRowView(row: row) }
+                    }
+                }
+                if !settings.isEmpty {
+                    Section("Your choices") {
+                        ForEach(settings) { s in
+                            HStack(spacing: 10) {
+                                Image(systemName: s.symbol)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 28)
+                                Text(s.title).font(.body.monospaced())
+                                Spacer()
+                                Text(s.detail).foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                }
+                if count == 0 && settings.isEmpty {
+                    Text("Nothing to change.").foregroundStyle(.secondary)
+                }
+            }
+            .listStyle(.inset)
+            .frame(minHeight: 380, maxHeight: .infinity)
+            .layoutPriority(1)  // the list fills the sheet before the bottom spacer gets any room
+            if !lockIns.isEmpty {
+                NoteRow(
+                    symbol: "lock.fill", tint: .secondary,
+                    text: "Locking in saves your choice, so installing another app (for example Keynote or Xcode) can't quietly take these files over.")
+            }
+            ForEach(model.quietChoiceNotes, id: \.self) { note in
+                NoteRow(symbol: "info.circle", tint: .secondary, text: note)
             }
             if model.changes.contains(where: \.viaHelper) {
                 NoteRow(
@@ -110,12 +158,18 @@ private struct ChangeRowView: View {
                 }
             }
             Spacer(minLength: 8)
-            AppBadge(bundleID: row.from, placeholder: "No App")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            Image(systemName: "arrow.right").foregroundStyle(.tertiary)
-            AppBadge(bundleID: row.to)
-                .font(.callout.weight(.medium))
+            if row.isLockIn {
+                Image(systemName: "lock.fill").foregroundStyle(.secondary).help("Already opens here; this saves it")
+                AppBadge(bundleID: row.to)
+                    .font(.callout.weight(.medium))
+            } else {
+                AppBadge(bundleID: row.from, placeholder: "No App")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Image(systemName: "arrow.right").foregroundStyle(.tertiary)
+                AppBadge(bundleID: row.to)
+                    .font(.callout.weight(.medium))
+            }
         }
         .padding(.vertical, 3)
     }

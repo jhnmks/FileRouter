@@ -1,6 +1,6 @@
 # FileRouter: design
 
-Companion to `HANDOFF.md`. The handoff says *what we learned*; this file says *what we will build*.
+Companion to `docs/MACOS-NOTES.md`, which keeps what we learned and the safety rules from the original project handoff ("the handoff" below). This file says what was built and why.
 
 Labels follow the handoff: **[Tested]** on the owner's Mac, **[Reported]** from docs or other projects, **[Idea]** unchecked. **[OWP]** means "read in OpenWithPanel's source code, not run by us" (https://github.com/zhaojiannet/openwithpanel, MIT). We take ideas from it, not code. If code is ever copied, keep its MIT notice.
 
@@ -505,6 +505,11 @@ Changes since section 13:
 - **Install:** `scripts/deploy.sh` (bundle, install to `/Applications`, relaunch). `install.sh` re-registers the embedded helper and waits 2 s.
 
 An audit checklist is in `docs/AUDIT.md`.
+
+**1.0.1**
+- **Lock in:** a chosen app is now always written as an entry, even when macOS already picks it. Before, those types had no entry, so a new install could take them over. The review lists these separately as "already open in the app you chose · will be locked in". `Desired.changes` keeps its `isAlreadyEffective` hook, but `Engine` passes `false`.
+- **Review sheet:** lists changes to your choices (category app, per-extension app or Not Set, added or removed extensions, the binary-file option) even when no file type changes, with a specific reason for each.
+- **Docs:** `HANDOFF.md` was replaced by `docs/MACOS-NOTES.md` (findings, traps, safety rules).
 
 ## 15. Open questions (remaining)
 

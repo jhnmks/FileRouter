@@ -71,7 +71,7 @@ public struct HandlerEntry: Sendable, Hashable, Codable {
 
     public var roleAll: String? { raw[LSKeys.roleAll]?.stringValue }
 
-    /// The entry shape tested on the owner's Mac (HANDOFF section 3).
+    /// The entry shape tested on the owner's Mac (docs/MACOS-NOTES.md).
     public static func make(_ key: HandlerKey, roleAll bundleID: String) -> HandlerEntry {
         var raw: [String: PlistValue] = [
             LSKeys.roleAll: .string(bundleID.lowercased()),

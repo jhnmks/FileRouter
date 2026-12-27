@@ -545,12 +545,17 @@ private struct PendingBar: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let count = model.changes.count
-        let title = count == 0
-            ? "Settings changed"
-            : (model.draft == model.saved
-                ? "\(count) file type\(count == 1 ? "" : "s") to set back"
-                : "\(count) change\(count == 1 ? "" : "s") ready")
+        let switching = model.switchingChanges.count
+        let lockIns = model.lockInChanges.count
+        let title: String = {
+            if switching > 0 {
+                return model.draft == model.saved
+                    ? "\(switching) file type\(switching == 1 ? "" : "s") to set back"
+                    : "\(switching) change\(switching == 1 ? "" : "s") ready"
+            }
+            if lockIns > 0 { return "\(lockIns) file type\(lockIns == 1 ? "" : "s") to lock in" }
+            return "Settings changed"
+        }()
         VStack(spacing: 0) {
             Divider()
             HStack(spacing: 12) {

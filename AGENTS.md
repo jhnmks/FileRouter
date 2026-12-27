@@ -1,6 +1,6 @@
 # FileRouter: notes for coding agents
 
-Read `HANDOFF.md` (what we learned) and `docs/DESIGN.md` (what we built) first.
+Read `docs/MACOS-NOTES.md` (what we learned about macOS, and the safety rules) and `docs/DESIGN.md` (what we built) first.
 
 ## Build and test (Command Line Tools only, no Xcode)
 
@@ -13,4 +13,4 @@ Read `HANDOFF.md` (what we learned) and `docs/DESIGN.md` (what we built) first.
 ## Safety
 
 - Installing only copies the app. Never apply file-type changes (`filerouter apply`, `selftest`, `undo`, `restore`) on the owner's Mac without asking first.
-- Follow the safety rules in `HANDOFF.md` section 6.
+- Follow the safety rules in `docs/MACOS-NOTES.md` section 4.

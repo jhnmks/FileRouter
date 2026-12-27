@@ -26,8 +26,9 @@ enum ApplyCommands {
         let to = c.after.first?.roleAll ?? "macOS default"
         let changing = exts?.first { actual[$0] != c.after.first?.roleAll } ?? exts?.first
         let from = changing.flatMap { actual[$0] } ?? "macOS default"
-        let released = planned.desired.handlers[c.key] == nil ? "  (no longer managed)" : ""
-        return "\(label): \(from) -> \(to)\(released)"
+        if planned.desired.handlers[c.key] == nil { return "\(label): \(from) -> \(to)  (no longer managed)" }
+        if from == to { return "\(label): \(to)  (already opens there; lock in)" }
+        return "\(label): \(from) -> \(to)"
     }
 
     static func plan() throws {

@@ -38,7 +38,7 @@ This format is **not documented by Apple** and may change with a macOS update. I
 
 Your choices are saved in `~/.config/filerouter/config.json`, which you can keep with your dotfiles. Snapshots and the undo journal live in `~/Library/Application Support/FileRouter/`.
 
-More detail: [`docs/DESIGN.md`](docs/DESIGN.md) and [`HANDOFF.md`](HANDOFF.md).
+More detail: [`docs/DESIGN.md`](docs/DESIGN.md) and [`docs/MACOS-NOTES.md`](docs/MACOS-NOTES.md).
 
 ## Build from source
 

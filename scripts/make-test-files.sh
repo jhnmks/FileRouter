@@ -1,5 +1,5 @@
 #!/bin/sh
-# Creates the HANDOFF section 8 test files. Usage: scripts/make-test-files.sh [dir]
+# Creates the helper test files (docs/MACOS-NOTES.md section 5). Usage: scripts/make-test-files.sh [dir]
 set -eu
 D="${1:-/tmp/filerouter-tests}"
 rm -rf "$D"

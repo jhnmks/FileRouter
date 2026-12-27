@@ -2,7 +2,7 @@
 
 Use this **alongside your own checklist**. It lists where the risk is, what the author already knows is weak, and the rules you must follow on the owner's Mac.
 
-Read first: `AGENTS.md` (how to build and the safety rules), `HANDOFF.md` (what was learned about macOS), `docs/DESIGN.md` (what was built).
+Read first: `AGENTS.md` (how to build and the safety rules), `docs/MACOS-NOTES.md` (what was learned about macOS, and the safety rules), `docs/DESIGN.md` (what was built).
 
 ---
 
@@ -37,7 +37,7 @@ Files: `Sources/FileRouterCore/Planner.swift`, `Desired.swift`, `Journal.swift`,
 
 - [ ] `Undo.plan` reverses only keys that still hold FileRouter's value. Keys changed by others since become conflicts and are left alone.
 - [ ] A key that is no longer wanted goes back to its entries in the `initial` snapshot (or is removed if it had none). Is `initial` ever overwritten? (It must not be.)
-- [ ] Several extensions can share one type (`.cpp .cc .cxx` = `public.c-plus-plus-source`). The "already effective, skip" check must look at **every** extension. A bug here was fixed at v1.0; check for similar ones.
+- [ ] Several extensions can share one type (`.cpp .cc .cxx` = `public.c-plus-plus-source`). A bug here was fixed at v1.0. Since 1.0.1 chosen apps are always written ("lock in"), so the skip check is off in `Engine`; check that lock-in rows are labelled correctly when only some extensions of a type already open in the app.
 - [ ] Group, `overrides` and `excluded` ("Not Set" per extension) combine correctly. Overrides win; excluded beats both.
 - [ ] Read-only groups (Disk Images & Installers) can never produce a change, even with a hand-edited config.
 - [ ] Forbidden types (`html`, browsers, apps, installers, disk images) can't be added as custom extensions or set by overrides.
@@ -87,7 +87,7 @@ Files: `scripts/bundle.sh`, `scripts/install.sh`, `scripts/deploy.sh`, `Support/
 - Not built yet:
   - An uninstall that restores every setting before the app is removed (safety rule 9).
   - Snapshot history and "restore to before FileRouter" in the window.
-  - Re-registering the helper when the app is moved (open question in HANDOFF).
+  - Re-registering the helper when the app is moved (open question in `docs/MACOS-NOTES.md`).
 - The undocumented LaunchServices preference format may change in any macOS update.
 - Finder's icon cache can show the old app's icon until logout; this is a macOS limitation.
 - `docs/DESIGN.md` sections 0–13 describe the build history; section 14 summarises the v1.0 state.
