@@ -1,0 +1,515 @@
+# FileRouter: design
+
+Companion to `HANDOFF.md`. The handoff says *what we learned*; this file says *what we will build*.
+
+Labels follow the handoff: **[Tested]** on the owner's Mac, **[Reported]** from docs or other projects, **[Idea]** unchecked. **[OWP]** means "read in OpenWithPanel's source code, not run by us" (https://github.com/zhaojiannet/openwithpanel, MIT). We take ideas from it, not code. If code is ever copied, keep its MIT notice.
+
+---
+
+## 0. Decisions
+
+| Topic | Decision |
+|---|---|
+| App | `FileRouter.app`, bundle ID `local.filerouter-app` |
+| Helper | `FileRouter Helper.app`, bundle ID `local.filerouter-app.helper` (saved in LaunchServices; never change it) |
+| Minimum macOS | 26.0; documented as "tested on 27" (owner's Mac: 27.2.1) |
+| Toolchain | Swift 6.4, SwiftPM only (no Xcode on this Mac). Build with `scripts/build.sh` and test with `scripts/test.sh`: the default Swift Build backend fails with Command Line Tools only, and Swift Testing needs an explicit framework path. A script will assemble and ad-hoc sign the `.app` bundles |
+| Sandbox | Off. Hardened runtime on when signing for real |
+| Settings (what you want) | `~/.config/filerouter/config.json`, safe to keep in dotfiles |
+| State (what happened) | `~/Library/Application Support/FileRouter/` (snapshots, journal, lock). Specific to this Mac, not for dotfiles |
+| Undo | Reverses only what FileRouter did. Never overwrites changes made by others since then |
+| Build order | CLI first (`filerouter`), then helper, then window. All three share one core library |
+
+Both bundle IDs are already all lowercase. That matters: LaunchServices stores IDs in lowercase, and OpenWithPanel lowercases them before writing **[OWP]**.
+
+---
+
+## 1. Scope
+
+**Version 1:** files with no extension (`public.data`), common text and code types, extensions no app declares (`dyn.*`), preview, apply, undo, takeover check, clean uninstall.
+
+**Not in version 1:** links, browser or mail (`public.html`, `http`, `mailto`), folders, rules by name or folder (planned, see section 9), translations, App Store.
+
+---
+
+## 2. Architecture
+
+### Bundles
+
+```
+FileRouter.app/
+  Contents/
+    MacOS/FileRouter            SwiftUI window
+    MacOS/filerouter            CLI (same core)
+    Helpers/FileRouter Helper.app/
+      Contents/MacOS/FileRouter Helper    AppKit, LSUIElement, no window
+```
+
+Nothing runs in the background. The helper starts when macOS hands it a file and quits less than a second after the last one.
+
+### Swift package
+
+```
+Package.swift
+Sources/
+  FileRouterCore/        Pure logic. No AppKit, no disk, no system calls. Fully unit-tested.
+    Model/               HandlerKey, HandlerEntry, PlistValue, Change, Plan
+    Planner.swift        desired state + current entries -> Plan
+    Journal.swift        applied plans and their inverses
+    Router.swift         helper decision: file facts + config -> open / reveal
+    Sniffer.swift        bytes -> text / binary
+    Config.swift         config.json model, versioned
+    Catalog.swift        type groups, collision warnings
+  FileRouterPlatform/    Thin wrappers around macOS. Each behind a protocol, with fakes for tests.
+    HandlerFile.swift    read LSHandlers from disk, write through CFPreferences
+    LaunchServices.swift query defaults, LSRegisterURL, NSWorkspace set-default
+    LSD.swift            restart lsd, wait
+    SnapshotStore.swift  snapshots on disk, read-back check
+    Lock.swift           single-writer lock file
+  filerouter/            CLI (small hand-written parser; no package dependencies)
+  FileRouterHelper/      helper app
+  FileRouterApp/         window
+Tests/
+  FileRouterCoreTests/
+  FileRouterPlatformTests/   only read-only or temp-dir tests
+Support/
+  Info-App.plist
+  Info-Helper.plist
+scripts/
+  bundle.sh              swift build -> assemble .app -> codesign --sign -
+```
+
+The Core/Platform split is taken from OpenWithPanel **[OWP]**. The point: everything that decides is pure and testable. Everything that touches the system is small and replaceable.
+
+---
+
+## 3. LaunchServices layer
+
+### Entry formats
+
+By content type (declared types, and `public.data`):
+
+```
+LSHandlerContentType       = public.data
+LSHandlerRoleAll           = local.filerouter-app.helper
+LSHandlerPreferredVersions = { LSHandlerRoleAll = "-" }
+```
+
+By extension (`dyn.*` types):
+
+```
+LSHandlerContentTag        = tf
+LSHandlerContentTagClass   = public.filename-extension
+LSHandlerRoleAll           = dev.zed.zed
+LSHandlerPreferredVersions = { LSHandlerRoleAll = "-" }
+```
+
+The handoff's tested entry includes `LSHandlerPreferredVersions`. OpenWithPanel leaves it out **[OWP]**. We keep it, since it's the tested form. Milestone 0 can try both.
+
+To turn a `dyn.*` type into its extension, use `UTType(id).tags[.filenameExtension]`. When reading, turn `ContentTag` entries back into types with `UTType(filenameExtension:)` **[OWP]**.
+
+### Reading: from the file on disk, not from CFPreferences
+
+Read `~/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist` directly.
+
+Why **[OWP]**: `lsd` writes this file itself, so the `cfprefsd` cache can be out of date. Changing the cached copy and writing it back once wiped out entries that `lsd` had just added.
+
+- File missing: start from an empty list.
+- File present but unreadable or malformed: **stop with an error**. Treating it as empty would erase every handler on write.
+
+### Writing: through CFPreferences
+
+```swift
+CFPreferencesSetAppValue("LSHandlers" as CFString, entries as CFArray, domain as CFString)
+guard CFPreferencesAppSynchronize(domain as CFString) else { throw .synchronizeFailed }
+```
+
+This answers handoff open question 1: OpenWithPanel uses exactly this domain name with `CFPreferences` **[OWP]**. Milestone 0 confirms it on this Mac.
+
+Narrowing the race with `lsd`:
+
+1. Read again right before writing.
+2. Write.
+3. Read again. Every entry we didn't intend to change must still be there, unchanged.
+
+If step 3 fails, stop, report, and don't restart `lsd`.
+
+### Restarting lsd
+
+Run `/usr/bin/killall lsd` through `Process` (not a shell), wait 2 seconds **[OWP]**, then start checking. Once per batch.
+
+### Registering the helper
+
+Use `LSRegisterURL(helperURL, true)` **[OWP]** instead of running `lsregister`. Then wait at least 12 seconds before any `lsd` restart (handoff, `lsd` timing). Only needed when the helper is new or the app moved.
+
+### Two ways to set a type
+
+| Method | Used for | Dialog |
+|---|---|---|
+| `.direct` (write entry + restart `lsd`) | `public.data`, `dyn.*`, and declared types by default | None. Our preview and Apply replace it |
+| `.api` (`NSWorkspace.setDefaultApplication(at:toOpen:)`) | Fallback when a direct write didn't take effect | macOS asks "Use" or "Keep" for each type |
+
+Types where the API always fails (-50) and only `.direct` works: `public.data`, `public.content`, `public.item` **[OWP]**. FileRouter only ever touches `public.data` of these.
+
+**Order:** direct writes, then the `lsd` restart, then API calls. `lsd` writes API changes to the file later, so this order keeps the two from overwriting each other **[OWP]**.
+
+**Fallback:** after the restart, any declared type that didn't take effect is retried through the API, one by one. If the user clicks "Keep", record that type as *declined* and don't ask again **[OWP]**.
+
+Before each API call, check the current value. A previous call may already have changed it **[OWP]**.
+
+### Checking the result
+
+Poll every 0.5 seconds, for up to 15 seconds:
+
+| Key | How to check |
+|---|---|
+| Declared type | `NSWorkspace.urlForApplication(toOpen: UTType)` |
+| `dyn.*` extension | Same, using `UTType(filenameExtension:)` |
+| `public.data` | Create a temp probe file with no extension, then `urlForApplication(toOpen: URL)`. This is what a double-click uses |
+
+Compare bundle IDs case-insensitively **[OWP]**. After applying, read back the real system state and show that, not what we intended.
+
+---
+
+## 4. Planning and applying
+
+### Model (in Core)
+
+```swift
+enum PlistValue: Sendable, Hashable, Codable { string, int, real, bool, date, data, array, dict }
+
+enum HandlerKey: Hashable, Sendable {
+    case contentType(String)                   // compared case-insensitively
+    case tag(String, tagClass: String)         // e.g. ("tf", "public.filename-extension")
+}
+
+struct HandlerEntry: Sendable, Hashable {
+    var raw: [String: PlistValue]              // the whole original dict, never trimmed
+    var key: HandlerKey?                       // nil for entries we don't understand (we keep them)
+}
+
+struct Change: Sendable {
+    let key: HandlerKey
+    let before: [HandlerEntry]                 // every entry that matched; [] if none
+    let after: HandlerEntry?                   // nil = remove our entry
+    let method: Method                         // .direct / .api
+    let warnings: [Warning]                    // .sharedExtension, .browserType, ...
+}
+
+struct Plan: Sendable { let changes: [Change]; let registerHelper: Bool }
+
+enum Planner {
+    static func plan(current: [HandlerEntry], desired: [HandlerKey: String]) -> Plan
+    static func applying(_ plan: Plan, to: [HandlerEntry]) -> [HandlerEntry]
+}
+```
+
+- Entries are kept as raw dictionaries, so "keep every other entry exactly as it was" holds automatically.
+- A change replaces **all** entries matching its key, including duplicates and role-specific ones (`LSHandlerRoleViewer` and others). All of them are saved in `before`, so undo can put them back exactly.
+
+### Apply flow
+
+```mermaid
+flowchart TD
+    A[Take lock] --> B[Read LSHandlers from disk]
+    B --> C[Save snapshot, read back, compare]
+    C --> D[Plan and show preview with warnings]
+    D --> E{Apply?}
+    E -- no --> Z[Release lock]
+    E -- yes --> F{Helper new or moved?}
+    F -- yes --> G[LSRegisterURL, wait 12 s]
+    F -- no --> H
+    G --> H[Read again, re-plan if changed]
+    H --> I[Write direct changes, then check others untouched]
+    I --> J[killall lsd once, wait 2 s]
+    J --> K[API fallback for anything not applied]
+    K --> L[Check each key, up to 15 s]
+    L --> M[Append journal record]
+    M --> Z
+```
+
+The lock is a lock file in the state folder, so the CLI and the window never apply at the same time.
+
+---
+
+## 5. Snapshots, journal, undo
+
+### On disk
+
+```
+~/Library/Application Support/FileRouter/
+  snapshots/
+    initial.plist            first state ever seen; written once, never overwritten
+    2026-12-25T14-03-11.plist
+    ...                      newest 20 kept, plus initial
+  journal.json               one record per apply: id, date, snapshot, changes (before/after), results
+  original-handlers.json     what public.data etc. opened with before FileRouter, for "original app"
+  lock
+  UNINSTALL.txt              how to restore by hand if the app was dragged to the Trash
+```
+
+A snapshot is the exact `LSHandlers` array plus metadata (date, macOS build). It counts as saved only after it has been read back and compared equal (safety rule 1).
+
+The "initial" snapshot, the 20-snapshot history and `UNINSTALL.txt` are all ideas from OpenWithPanel **[OWP]**.
+
+### Undo: reverse only our own changes
+
+For each change in the journal record:
+
+- **Current entries for the key still equal our `after`:** put `before` back exactly. That includes *removing* our entry when there was none before.
+- **Something else changed the key since:** skip it and report it ("`.yaml` was changed by Xcode, skipped").
+
+Example: Monday you set `.yaml` and `.tf` to Zed. Tuesday an Xcode update takes `.yaml`. Undoing Monday reverts `.tf` and leaves `.yaml` with Xcode.
+
+Two more commands use the same conflict-safe logic:
+
+| Command | What it does |
+|---|---|
+| Undo (`⌘Z`, `filerouter undo`) | Reverses the last apply. Can be repeated |
+| Restore initial | For every key FileRouter ever touched, put back its entries from `initial.plist`, skipping keys others changed |
+| Restore snapshot (emergency) | Writes a whole snapshot back. Overwrites everything. Explicit confirmation, lists every difference first |
+
+We can do better than OpenWithPanel here. It restores by *pointing types back to an app*, because it records resolved apps **[OWP]**. We keep raw entries, so undo can remove an entry and give the choice back to macOS, exactly as before.
+
+### Takeover check
+
+On launch of the window, and in `filerouter doctor`: compare the desired state from config with the real state. For every key that differs and isn't *declined*, show who took it and offer "Set back". No background agent.
+
+---
+
+## 6. Helper
+
+### Lifecycle
+
+```swift
+@main final class HelperDelegate: NSObject, NSApplicationDelegate
+```
+
+- `application(_:open:)` may be called **several times** before the helper quits. Each call is handled and counted.
+- After the last batch finishes, wait **800 ms idle** before quitting. If it quit at once, a file opened right after would go to a dying process, fail with -600 and be lost **[OWP]**.
+- In `applicationDidFinishLaunching`, if no file has arrived, quit. This happens when someone double-clicks the helper itself **[OWP]**.
+- Files are grouped by target app and opened with one `NSWorkspace.open(urls, withApplicationAt:)` per app.
+- If opening fails or the app is missing, show the files in Finder instead. A file is never lost silently **[OWP]**.
+- If the config is unreadable, show everything in Finder and log why **[OWP]**.
+- Logging uses `os.Logger`, subsystem `local.filerouter-app.helper`. File names are logged as `.private` **[OWP]**.
+
+### Router (pure, in Core)
+
+```swift
+struct FileFacts { path; contentType; supertypes; kind: .text / .binary / .unreadable }
+
+enum Decision {
+    case open(bundleID: String, reason: Reason)
+    case reveal(reason: Reason)
+}
+
+enum Reason { case binary, editor, original, noRoute, guardTriggered }   // later: .rule(id)
+```
+
+Order in version 1:
+
+1. **Binary:** follow `binaryAction`. Options are `reveal` (default), `editor`, or `original` (the app that opened `public.data` before FileRouter, usually TextEdit).
+2. **Text or unreadable:** open in `editor`. An unreadable file goes to the editor so it can show its own permission error.
+3. **Guards:**
+   - A target equal to the helper's own ID becomes `.reveal(.guardTriggered)` (safety rules 4 and 5).
+   - A missing editor falls back to TextEdit.
+
+The `Reason` is kept so "Why did this open here?" can show it later.
+
+### Sniffer
+
+First 8 KB:
+
+1. Empty file: text.
+2. Byte-order marks for UTF-8, UTF-16 LE/BE and UTF-32 LE/BE: text.
+3. Any zero byte: binary.
+4. Valid UTF-8, allowing up to 3 cut-off bytes at the 8 KB edge: text.
+5. **Legacy fallback:** under 5% control bytes (anything below 0x20 except tab, LF, CR, FF and ESC) counts as text. This covers Windows-1253 and similar.
+6. Otherwise: binary.
+
+OpenWithPanel stops at step 4 **[OWP]**. Step 5 is ours and fixes the Greek legacy-encoding gap from the handoff.
+
+---
+
+## 7. Config file
+
+`~/.config/filerouter/config.json`. Written only by FileRouter, or by you. Read by the app, the CLI and the helper.
+
+```json
+{
+  "version": 1,
+  "editor": "dev.zed.Zed",
+  "binaryAction": "reveal",
+  "noExtensionFiles": true,
+  "groups": {
+    "config": "dev.zed.Zed",
+    "scripts": "dev.zed.Zed"
+  },
+  "overrides": {
+    "public.markdown": "com.apple.TextEdit"
+  },
+  "extensions": {
+    "tf": "dev.zed.Zed",
+    "nomad": "dev.zed.Zed"
+  }
+}
+```
+
+- `groups` sets a whole group at once. `overrides` gives a single type its own app; changing the group later leaves overrides alone **[OWP]**.
+- `extensions` covers `dyn.*` types (written as extension entries).
+- Unknown keys are kept when FileRouter rewrites the file, so newer versions don't lose settings.
+- Machine-specific data (declined types, original handlers) is **not** stored here. It lives in the state folder, so the file can be shared between Macs.
+
+---
+
+## 8. CLI
+
+```
+filerouter status                  # desired vs actual, per key
+filerouter plan                    # what apply would change (read-only)
+filerouter apply [--yes]           # preview, confirm, apply
+filerouter undo                    # reverse last apply, conflict-safe
+filerouter restore initial         # conflict-safe
+filerouter restore <snapshot> --force
+filerouter snapshot                # save one now
+filerouter doctor                  # helper registered? path right? takeovers? file readable?
+filerouter why <file>              # type, supertypes, default app, router decision
+filerouter selftest                # milestone 0
+```
+
+Every command that writes shows the plan and asks, unless `--yes` is given.
+
+---
+
+## 9. Ideas from OpenWithPanel
+
+| Idea | Decision |
+|---|---|
+| Read the plist from disk, write through CFPreferences, never treat unreadable as empty | **Adopt** (v1, milestone 0) |
+| Direct writes first, `lsd` restart, then API; API fallback for declared types | **Adopt** |
+| Helper: 800 ms idle exit, quit if launched with no file, reveal on failure | **Adopt** |
+| Lowercase or case-insensitive bundle IDs | **Adopt** |
+| Core and Platform split with fakes for tests | **Adopt** |
+| Initial snapshot, 20 history, `UNINSTALL.txt`, uninstall restores first and stops on any failure | **Adopt** (milestone 5) |
+| Groups with per-type overrides | **Adopt** (milestone 4) |
+| Exclude `.ts`, `.r`, `.exs`, `.fs` from the Code group (they are video, Rez, Logic, shaders to macOS) | **Adopt** as warnings plus exclusion by default |
+| "What FileRouter wrote" screen listing every place we change | **Adopt** (milestone 3, cheap and builds trust) |
+| Diagnose: drop a file to see why it opens where it does | **Adopt** as `filerouter why`, later in the window |
+| Rules by name, folder, text or binary, first match wins | **Later.** Router already returns `Reason`, so rules slot in |
+| Folder rules via per-file "Open With" | **Later** (fallback if `public.data` writes stop working) |
+| Preset export or import (JSON); duti-format export | **Free**, since `config.json` is already portable |
+| Links, browser, "Don't Open", 15 languages, update checker | **Skip** in v1 |
+| Restoring by pointing back to an app | **Improve:** we restore raw entries (section 5) |
+
+---
+
+## 10. Milestone 0 plan
+
+`filerouter selftest`, run from `.build/`, no app bundle needed.
+
+1. Take the lock.
+2. Read `LSHandlers` from disk **and** through `CFPreferencesCopyAppValue`. Report whether they differ (tests the cache finding on this Mac).
+3. Save snapshot A, read it back, compare.
+4. Show the plan: add `filerouter-test` → `com.apple.textedit` (extension entry). Ask for confirmation.
+5. Write, check untouched entries, `killall lsd`, then poll until `.filerouter-test` resolves to TextEdit (up to 15 s).
+6. Undo through the journal (the real undo code path, not a full restore), restart `lsd`, then poll until it no longer resolves to TextEdit.
+7. Read B. Report the difference between A and B **entry by entry**. Pass when they are equal.
+8. Also confirm: no `local.open-in-zed` entry appeared, and `public.data` is untouched.
+
+Read-only commands (`status`, `snapshot`, `why`) can be built and run without asking. `selftest` runs only after the owner approves.
+
+---
+
+## 11. Milestone 0 result [Tested, 26 Dec 2026, macOS 27.2.1]
+
+`filerouter selftest` passed:
+
+- `CFPreferencesSetAppValue` + `CFPreferencesAppSynchronize` on `com.apple.LaunchServices/com.apple.launchservices.secure` works. The file on disk matched exactly what we wrote, right after synchronize. This answers handoff open question 1.
+- An extension entry (`LSHandlerContentTag` + `public.filename-extension`, with `LSHandlerPreferredVersions`) took effect 0.1 s after the 2-second post-restart wait, checked from a fresh process.
+- Undo through the journal removed it, and the old behaviour came back after 0.1 s.
+- Before and after: same 5 entries in the same order, checked by FileRouter and by `defaults read`. The browser (Zen) and Alfred entries were untouched.
+- The CFPreferences cache matched the disk both times. The staleness OpenWithPanel reported was not seen here, but we still read from disk.
+- Integer `LSHandlerModificationDate` values round-trip unchanged through `PlistValue`.
+
+## 12. Milestone 1 result [Tested, 26 Dec 2026, macOS 27.2.1]
+
+`build/FileRouter Helper.app` (built by `scripts/bundle.sh`) was run with `open -a` on the files from `scripts/make-test-files.sh`. Results are from the helper's own log (`log show --info --predicate 'subsystem == "local.filerouter-app.helper"'`):
+
+| File | Detected | Went to |
+|---|---|---|
+| `.zshrc`, `LICENSE`, `Makefile`, empty | text | Zed |
+| Greek UTF-8 > 8 KB (cut mid-letter) | text | Zed |
+| UTF-16 with BOM, Windows-1253 Greek | text | Zed |
+| Names with spaces, quotes, Greek letters | text | Zed |
+| PNG with no extension | binary | Finder |
+| No read permission | unreadable | Zed (shows its own error) |
+| 10 files at once | text | one batch, 10 to Zed in one call |
+| Two `open` calls back to back | text | 2 batches in one helper process, then quit |
+
+- The helper quit about 0.8 s after the last batch every time. No process was left behind.
+- `exec-noext` is `public.unix-executable`, not `public.data`, so the helper will never get it. Confirmed with `filerouter why`.
+- Registering the helper (it declares `public.data`, rank Alternate) did **not** change the default: no-extension files still open in TextEdit. Making it the default is milestone 2.
+- Not tested live: editor uninstalled (unit test only) and files on network drives.
+
+## 13. Milestones 2 to 4: groups, engine, window [Built, 26 Dec 2026]
+
+**Core**
+- `Catalog.swift`: 6 groups (Plain Text, Markdown & Docs, Source Code, Shell Scripts, Config & Data, Files Without Extension).
+  - Warnings for shared extensions (`.m`, `.pl`, `.lock`, and `.ts`/`.csv`/`.pem` if added).
+  - Forbidden types: browser files (`html`) and anything that runs or installs (`app`, `command`, `pkg`).
+- `Config.swift`: `groups` (group → app), `overrides` (extension → app), `custom` (extra extensions per group), `binaryAction`.
+- `Desired.swift`: config → wanted handlers.
+  - Overrides win.
+  - Files Without Extension → `public.data` → helper.
+  - Keys no longer managed go back to their entries in the `initial` snapshot.
+  - Keys that already open with the wanted app, and have no entry, are left alone.
+
+**Platform**
+- `Engine.swift`: one apply and undo path for both the CLI and the window.
+  - Apply: lock, snapshot, register the helper if needed (wait 12 s), commit, journal (records the managed keys and the config bytes before), save config, one `lsd` restart, then check from a fresh process for up to 15 s.
+  - Undo: restores the config file too.
+- Fallback: if a declared type didn't take effect, the window offers "Ask macOS…" (`NSWorkspace.setDefaultApplication`, with the system's confirmation).
+
+**Window** (`Sources/FileRouterApp`)
+- System Settings-style grouped form, with a coloured icon tile per group and the system's own file icons per format.
+- App menus show app icons. Each group has "Not Set" (macOS decides); each format has "Same as Group"; both have "Other…".
+- Search by extension. Pending-changes bar (Discard / Review and Apply).
+- Review sheet shows old app → new app, with warnings. Then a progress view, then a result sheet that shows what macOS actually uses.
+- Undo sheet lists what will be put back, and what will be left alone because another app changed it.
+- Banner when another app has taken over a type.
+
+**Packaging**
+- `scripts/bundle.sh` builds `build/FileRouter.app`, with the helper and CLI in `Contents/Helpers/`, then signs ad hoc.
+- `scripts/install.sh` copies the app to `~/Applications` and registers only that copy.
+- `scripts/make-icon.swift` draws the app icon.
+
+**Toolchain notes**
+- SwiftUI's `@State` macro plugin isn't in Command Line Tools. Use `State(initialValue:)` directly, or a plain `let` for the model.
+- The bundled CLI sits in `Contents/Helpers/`, because `MacOS/FileRouter` and `MacOS/filerouter` would clash on a case-insensitive disk.
+
+## 14. State at v1.0 [27 Dec 2026]
+
+Changes since section 13:
+
+- **Window:** sidebar layout (`NavigationSplitView`, always visible). Each category has its own detail pane with a drift banner and Fix button, app badges ("Opens now") and per-extension status (matches, pending, drift, unmanaged). The guide opens from the ⓘ button at the sidebar's top right, from Help (⌘?) and once on first launch.
+- **Catalog:** 21 categories in 5 sections.
+  - Text & Code
+  - Documents: PDF, Word Processing, Spreadsheets, Presentations, E-books
+  - Media: Images, Video, Audio, Camera RAW, Subtitles
+  - Design: Fonts, 3D & Design
+  - Archives & Installers: Archives, plus Disk Images & Installers, which is **view only** (`isReadOnly`) and never written
+- **Config:** `excluded` (per-extension "Not Set": leave it to macOS even when the category has an app).
+- **Fix:** the "already effective, skip" check and the check after Apply now cover every extension of a shared type. Before, `.cxx`/`.cc` were skipped because `.cpp` already opened in Zed.
+- **Warnings:** kept only where a different *kind* of file is affected (`.key`, `.obj`, and `.ts`/`.pem`/`.r`/`.exs` if added). Shown in the row.
+- **Finder icons:** "Refresh File Icons…" restarts the user's `iconservicesagent` and Finder after confirmation. Some icons only update after logout.
+- **Install:** `scripts/deploy.sh` (bundle, install to `/Applications`, relaunch). `install.sh` re-registers the embedded helper and waits 2 s.
+
+An audit checklist is in `docs/AUDIT.md`.
+
+## 15. Open questions (remaining)
+
+- Does `LSHandlerPreferredVersions` matter? Tested form has it, OpenWithPanel omits it.
+- Does the setting survive a macOS update? (Test on the next 27.x update.)
+- Does moving `FileRouter.app` break the helper link? Plan: on each launch, `doctor` checks the registered helper path and re-registers if it's wrong.
+- Why did the Kotlin and Gradle types fail with error 256 under `dutix`? Re-test with the direct method in milestone 4.
+

@@ -1,0 +1,48 @@
+import FileRouterCore
+import Foundation
+import UniformTypeIdentifiers
+
+public struct ResolvedFormat: Sendable, Hashable {
+    public let ext: String
+    public let key: HandlerKey
+    public let uti: String
+    /// No installed app declares it; macOS made up a `dyn.*` type. Set by extension.
+    public let isDynamic: Bool
+    /// Other types that share this extension (e.g. .ts is TypeScript and MPEG video).
+    public let otherTypes: [String]
+}
+
+public enum TypeResolver {
+    public static func resolve(_ ext: String) -> ResolvedFormat? {
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return nil }
+        let others = UTType.types(tag: ext, tagClass: .filenameExtension, conformingTo: nil)
+            .map(\.identifier).filter { $0 != type.identifier && !$0.hasPrefix("dyn.") }
+        return ResolvedFormat(
+            ext: ext, key: type.isDynamic ? .fileExtension(ext) : .type(type.identifier),
+            uti: type.identifier, isDynamic: type.isDynamic, otherTypes: others)
+    }
+
+    /// Extension -> key, or nil if FileRouter must not touch it.
+    public static func key(for ext: String) -> HandlerKey? {
+        if ext.isEmpty { return Desired.noExtensionKey }
+        if Catalog.forbiddenReason(ext) != nil { return nil }
+        return resolve(ext)?.key
+    }
+
+    /// An extension whose probe file exercises this key ("" = no extension).
+    public static func probeExtension(for key: HandlerKey) -> String? {
+        switch key {
+        case Desired.noExtensionKey: ""
+        case .tag(let tag, let cls) where cls == LSKeys.filenameExtension: tag
+        case .tag: nil
+        case .contentType(let id): UTType(id)?.preferredFilenameExtension
+        }
+    }
+
+    /// Human label: ".py", "No extension", or the identifier.
+    public static func label(for key: HandlerKey) -> String {
+        if key == Desired.noExtensionKey { return "No extension" }
+        if let ext = probeExtension(for: key), !ext.isEmpty { return "." + ext }
+        return key.description
+    }
+}

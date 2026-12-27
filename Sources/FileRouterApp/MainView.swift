@@ -1,0 +1,577 @@
+import AppKit
+import FileRouterCore
+import FileRouterPlatform
+import SwiftUI
+
+struct MainView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        // The sidebar always stays visible: no toggle button, and collapsing is ignored.
+        NavigationSplitView(columnVisibility: .constant(.all)) {
+            Sidebar()
+                .navigationSplitViewColumnWidth(min: 230, ideal: 260, max: 340)
+                .toolbar(removing: .sidebarToggle)
+                // Declared on the sidebar column, so it sits in the sidebar's part of the toolbar,
+                // in the spot the sidebar toggle used to occupy.
+                .toolbar {
+                    // Flexible space pushes the button to the sidebar's right edge, like the toggle.
+                    ToolbarSpacer(.flexible)
+                    ToolbarItem(placement: .automatic) {
+                        Button {
+                            model.showGuide()
+                        } label: {
+                            Label("How FileRouter Works", systemImage: "info.circle")
+                        }
+                        .help("What FileRouter does and how to use it")
+                    }
+                }
+        } detail: {
+            Group {
+                if let item = model.selectedGroup {
+                    CategoryDetail(item: item)
+                        .id(item.id)
+                } else {
+                    ContentUnavailableView(
+                        "Choose a Category", systemImage: "sidebar.left",
+                        description: Text("Pick a kind of file on the left to choose the app that opens it."))
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if model.hasPendingWork { PendingBar() }
+            }
+            .animation(.snappy(duration: 0.2), value: model.hasPendingWork)
+        }
+        .searchable(text: $model.search, placement: .sidebar, prompt: "Search extensions")
+        .toolbar { Toolbar() }
+        .overlay {
+            if model.isLoading && model.actual.isEmpty {
+                ProgressView("Reading your settings…")
+                    .padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        .sheet(item: $model.flow) { flow in
+            switch flow {
+            case .changes: ChangesSheet()
+            case .addExtension(let groupID): AddExtensionSheet(groupID: groupID)
+            case .guide: GuideSheet()
+            }
+        }
+        .alert(
+            "FileRouter", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })
+        ) {
+            Button("OK") { model.alert = nil }
+        } message: {
+            Text(model.alert ?? "")
+        }
+    }
+}
+
+// MARK: Sidebar
+
+private struct Sidebar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        // The footer sits below the list (not in a safe-area inset), so rows can't scroll under it.
+        VStack(spacing: 0) {
+            List(selection: $model.selection) {
+                ForEach(model.visibleSections, id: \.section) { entry in
+                    Section(entry.section.rawValue) {
+                        ForEach(entry.groups) { item in
+                            SidebarRow(item: item).tag(item.id)
+                        }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .overlay {
+                if model.visibleGroups.isEmpty {
+                    ContentUnavailableView.search(text: model.search)
+                }
+            }
+            SidebarFooter()
+        }
+    }
+}
+
+private struct SidebarRow: View {
+    @Environment(AppModel.self) private var model
+    let item: GroupItem
+
+    var body: some View {
+        let health = model.health(item)
+        HStack(spacing: 10) {
+            IconTile(symbol: item.group.symbol, tint: item.group.tint, size: 26)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.group.title).lineLimit(1)
+                Text(model.sidebarSubtitle(item))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if !health.drift.isEmpty {
+                Text("\(health.drift.count)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(.orange, in: Capsule())
+                    .help("\(health.drift.count) don't open with the app you chose")
+            } else if !health.pending.isEmpty {
+                Circle()
+                    .fill(.tint)
+                    .frame(width: 7, height: 7)
+                    .help("Changed, not applied yet")
+            } else if item.group.isReadOnly {
+                Image(systemName: "lock.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+private struct SidebarFooter: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            Label {
+                Text("Snapshot before every change. Undo anytime.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "lock.shield").foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .background(.background.secondary)
+    }
+}
+
+// MARK: Detail
+
+private struct CategoryDetail: View {
+    @Environment(AppModel.self) private var model
+    let item: GroupItem
+
+    var body: some View {
+        let health = model.health(item)
+        Form {
+            Section {
+                CategoryHeader(item: item)
+            }
+
+            if !health.drift.isEmpty {
+                DriftBanner(item: item, extensions: health.drift)
+            }
+
+            Section {
+                OpenWithRow(item: item)
+                if !model.actual.isEmpty {
+                    LabeledContent("Opens now") {
+                        UsageBadges(item: item)
+                            .frame(maxWidth: 360, alignment: .trailing)
+                    }
+                }
+            } footer: {
+                if !health.pending.isEmpty {
+                    Label("Changed. Click Review and Apply to make it take effect.", systemImage: "circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.tint)
+                }
+            }
+
+            if item.group.isNoExtension {
+                Section("How It Works") { NoExtensionDetails() }
+            } else {
+                Section {
+                    if item.group.isReadOnly { ReadOnlyNote() }
+                    ForEach(model.visibleFormats(item)) { format in
+                        FormatRow(format: format, group: item.group)
+                    }
+                    if !item.group.isReadOnly {
+                        AddExtensionButton(groupID: item.group.id)
+                    }
+                } header: {
+                    Text("Extensions")
+                } footer: {
+                    if !item.group.isReadOnly {
+                        Text("Give one extension its own app with the menu on its row.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if let error = model.planError {
+                Section {
+                    Label(error, systemImage: "exclamationmark.octagon.fill").foregroundStyle(.red)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle(item.group.title)
+        .navigationSubtitle(item.group.section.rawValue)
+    }
+}
+
+private struct CategoryHeader: View {
+    let item: GroupItem
+
+    var body: some View {
+        HStack(spacing: 16) {
+            IconTile(symbol: item.group.symbol, tint: item.group.tint, size: 56)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.group.title).font(.title2.weight(.semibold))
+                Text(item.group.summary).foregroundStyle(.secondary)
+                if !item.formats.isEmpty {
+                    Text("\(item.formats.count) extension\(item.formats.count == 1 ? "" : "s")")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            Spacer()
+        }
+        .padding(.vertical, 6)
+    }
+}
+
+private struct OpenWithRow: View {
+    @Environment(AppModel.self) private var model
+    let item: GroupItem
+
+    var body: some View {
+        LabeledContent {
+            if item.group.isReadOnly {
+                Label("View Only", systemImage: "lock.fill").foregroundStyle(.secondary)
+            } else {
+                AppPicker(
+                    selection: Binding(get: { model.groupChoice(item.group) }, set: { model.setGroup(item.group, $0) }),
+                    options: model.options(for: item.id, selected: model.draft.groups[item.id]))
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.group.isNoExtension ? "Open text files with" : "Open with")
+                    .font(.headline)
+                Text(item.group.isReadOnly
+                    ? "macOS chooses the app for these files."
+                    : "Not Set leaves the choice to macOS.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// Shown inside the category it applies to.
+private struct DriftBanner: View {
+    @Environment(AppModel.self) private var model
+    let item: GroupItem
+    let extensions: [String]
+
+    var body: some View {
+        let chosen = model.name(for: model.draft.groups[item.id] ?? extensions.first.flatMap { model.draft.overrides[$0] })
+        let list = extensions.map { $0.isEmpty ? "files without extension" : ".\($0)" }
+        let shown = list.prefix(5).joined(separator: " ") + (list.count > 5 ? " +\(list.count - 5)" : "")
+        Section {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.group.isNoExtension
+                        ? "Files without an extension don't open in \(chosen)"
+                        : (extensions.count == 1
+                            ? "1 extension doesn't open in \(chosen)"
+                            : "\(extensions.count) extensions don't open in \(chosen)"))
+                        .font(.headline)
+                    if !item.group.isNoExtension {
+                        Text(shown).font(.callout.monospaced()).foregroundStyle(.secondary)
+                    }
+                    Text("Another app may have taken them over, or they need one more apply.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Fix…") { model.beginApply() }
+                    .help("Review the changes that set these back")
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
+private struct ReadOnlyNote: View {
+    var body: some View {
+        Label {
+            Text("These files install software or mount disks, so macOS keeps them with the apps it chooses. FileRouter only shows what opens them.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "lock.fill").foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct AddExtensionButton: View {
+    @Environment(AppModel.self) private var model
+    let groupID: String
+
+    var body: some View {
+        Button {
+            model.flow = .addExtension(groupID)
+        } label: {
+            Label("Add Extension…", systemImage: "plus.circle")
+        }
+        .buttonStyle(.borderless)
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: Toolbar
+
+private struct Toolbar: ToolbarContent {
+    @Environment(AppModel.self) private var model
+
+    var body: some ToolbarContent {
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                model.beginUndo()
+            } label: {
+                Label("Undo Last Apply", systemImage: "arrow.uturn.backward")
+            }
+            .disabled(!model.canUndo)
+            .help("Undo the last change FileRouter applied")
+
+            Button {
+                model.refresh()
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+            .disabled(model.isLoading)
+            .help("Read the current settings again")
+
+            Menu {
+                Button("Show Settings File in Finder", systemImage: "doc.text") { model.revealSettingsFile() }
+                Button("Show Snapshots in Finder", systemImage: "clock.arrow.circlepath") { model.revealSnapshots() }
+                Divider()
+                Button("Refresh Finder Icons…", systemImage: "arrow.triangle.2.circlepath") { model.refreshFinderIcons() }
+                Divider()
+                Button("Reset All to macOS Defaults…", systemImage: "arrow.counterclockwise") { model.resetAll() }
+            } label: {
+                Label("More", systemImage: "ellipsis.circle")
+            }
+            .help("More")
+        }
+    }
+}
+
+// MARK: Rows
+
+private struct FormatRow: View {
+    @Environment(AppModel.self) private var model
+    let format: FormatItem
+    let group: TypeGroup
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: model.icons.file(uti: format.resolved?.uti, ext: format.ext))
+                .resizable()
+                .frame(width: 28, height: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("." + format.ext).font(.body.monospaced())
+                    if format.isCustom { Pill(text: "Custom", tint: .accentColor) }
+                }
+                FormatStatusLine(format: format, group: group)
+                    .help(model.formatHelp(format))
+                if let warning = format.warning {
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer()
+            if !group.isReadOnly {
+                AppPicker(
+                    selection: Binding(get: { model.formatChoice(format.ext) }, set: { model.setFormat(format.ext, $0) }),
+                    options: model.options(for: group.id, selected: model.draft.overrides[format.ext]),
+                    inheritLabel: model.inheritLabel(for: group))
+            }
+            if format.isCustom {
+                Button {
+                    model.removeExtension(format.ext, from: group.id)
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Remove .\(format.ext) from this category")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// What opens a format now, and how that compares with the choice in the menu next to it.
+private struct FormatStatusLine: View {
+    @Environment(AppModel.self) private var model
+    let format: FormatItem
+    let group: TypeGroup
+
+    var body: some View {
+        HStack(spacing: 4) {
+            switch model.formatStatus(format, in: group) {
+            case .unmanaged(let now):
+                Text(now.map { "Opens in \(model.name(for: $0))" } ?? "No app opens it yet")
+                    .foregroundStyle(.secondary)
+            case .matches(let chosen):
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Text("Opens in \(model.name(for: chosen))").foregroundStyle(.secondary)
+            case .pending(let now, let chosen):
+                Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(.tint)
+                Text("Opens in \(now.map { model.name(for: $0) } ?? "no app") now")
+                    .foregroundStyle(.secondary)
+                Image(systemName: "arrow.right").foregroundStyle(.tertiary)
+                Text("\(model.name(for: chosen)) after you apply").foregroundStyle(.tint)
+            case .drift(let now, let chosen):
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("Opens in \(now.map { model.name(for: $0) } ?? "no app"), not \(model.name(for: chosen))")
+                    .foregroundStyle(.orange)
+            }
+            if let notes = model.formatNotes(format) {
+                Text("· \(notes)").foregroundStyle(.tertiary)
+            }
+        }
+        .font(.caption)
+        .lineLimit(1)
+    }
+}
+
+private struct NoExtensionDetails: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Label {
+            Text("macOS won't let an app open files without an extension by default. FileRouter Helper receives them instead, sends text files to the app you choose, and quits. It never runs in the background.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "info.circle").foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+
+        FormatStatusLineNoExtension()
+
+        Picker(
+            "Files that aren't text",
+            selection: Binding(get: { model.draft.binaryAction }, set: { model.setBinaryAction($0) })
+        ) {
+            Label("Show in Finder", systemImage: "folder").tag(BinaryAction.reveal)
+            Label("Open in the Same App", systemImage: "doc.text").tag(BinaryAction.editor)
+            Label("Open in TextEdit", systemImage: "character.cursor.ibeam").tag(BinaryAction.original)
+        }
+
+        HelperStatusLine()
+    }
+}
+
+/// Status for files without extension, mapping the helper to the app it forwards to.
+private struct FormatStatusLineNoExtension: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let group = Catalog.group(Catalog.noExtensionID)!
+        LabeledContent("Double-clicking LICENSE now") {
+            switch model.status(ext: "", in: group) {
+            case .matches(let chosen):
+                Label("Opens in \(model.name(for: chosen))", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            case .pending(_, let chosen):
+                Label("Opens in \(model.name(for: chosen)) after you apply", systemImage: "circle.fill")
+                    .foregroundStyle(.tint)
+            case .drift(let now, _):
+                Label("Opens in \(now.map { model.name(for: $0) } ?? "no app")", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            case .unmanaged(let now):
+                Text("Opens in \(now.map { model.name(for: $0) } ?? "no app")").foregroundStyle(.secondary)
+            }
+        }
+        .font(.callout)
+    }
+}
+
+private struct HelperStatusLine: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let (symbol, tint, text): (String, Color, String) = {
+            if !model.helperIsBundled {
+                return ("exclamationmark.triangle.fill", .orange, "FileRouter Helper is missing. Run FileRouter from its app bundle.")
+            }
+            if model.helperStatus?.isCurrent == true {
+                return ("checkmark.seal.fill", .green, "FileRouter Helper is ready.")
+            }
+            return ("clock", .secondary, "FileRouter Helper will be registered when you apply. This adds about 12 seconds.")
+        }()
+        Label {
+            Text(text).font(.caption).foregroundStyle(.secondary)
+        } icon: {
+            Image(systemName: symbol).foregroundStyle(tint)
+        }
+    }
+}
+
+// MARK: Pending bar
+
+private struct PendingBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let count = model.changes.count
+        let title = count == 0
+            ? "Settings changed"
+            : (model.draft == model.saved
+                ? "\(count) file type\(count == 1 ? "" : "s") to set back"
+                : "\(count) change\(count == 1 ? "" : "s") ready")
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                Image(systemName: "square.and.pencil.circle.fill")
+                    .font(.title)
+                    .foregroundStyle(.tint)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.headline)
+                    Text("Nothing changes until you apply.").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Discard") { model.discard() }
+                    .disabled(model.draft == model.saved)
+                Button("Review and Apply…") { model.beginApply() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .background(.bar)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+}
