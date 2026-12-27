@@ -499,7 +499,7 @@ private struct FormatStatusLineNoExtension: View {
 
     var body: some View {
         let group = Catalog.group(Catalog.noExtensionID)!
-        LabeledContent("Double-clicking LICENSE now") {
+        LabeledContent {
             switch model.status(ext: "", in: group) {
             case .matches(let chosen):
                 Label("Opens in \(model.name(for: chosen))", systemImage: "checkmark.circle.fill")
@@ -512,6 +512,13 @@ private struct FormatStatusLineNoExtension: View {
                     .foregroundStyle(.orange)
             case .unmanaged(let now):
                 Text("Opens in \(now.map { model.name(for: $0) } ?? "no app")").foregroundStyle(.secondary)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Files without an extension right now")
+                Text("For example LICENSE, Makefile or .zshrc")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .font(.callout)
