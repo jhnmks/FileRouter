@@ -9,6 +9,10 @@ macOS won't let you choose an app for files like `LICENSE`, `Makefile` or `.zshr
 ## Features
 
 - **20 categories (191 extensions) in 5 sections:** Text & Code, Documents (PDF, Word, Spreadsheets, Presentations, E-books), Media (Images, Video, Audio, Camera RAW, Subtitles), Design (Fonts, 3D & Design), Archives & Installers.
+- **`.ts` done right:** `.ts` is both TypeScript and MPEG video. FileRouter Helper checks each file and sends video to your Video app and TypeScript to your Source Code app.
+- **From Finder:** right-click a file › **Services › Always Open This Kind With…** to pick its app without opening the window.
+- **History:** every change FileRouter made, with **Undo Back to Here**.
+- **Clean uninstall:** **More › Uninstall FileRouter…** puts every file type back before the app moves itself to the Trash.
 - **Per-extension control:** follow the category, use its own app, or **Not Set** to leave it to macOS. You can also add extensions that aren't listed.
 - **Extensions no app declares** (`.tf`, `.toml`, `.env`, `.zig`…) are set by extension.
 - **Files without an extension** go to FileRouter Helper. It sends text files to your chosen app, shows binary files in Finder, then quits. It never runs in the background.
@@ -25,6 +29,24 @@ macOS won't let you choose an app for files like `LICENSE`, `Makefile` or `.zshr
 - Apple silicon (the v1.0 release build is arm64 only; build from source for Intel)
 
 ## Install
+
+**With Homebrew:**
+
+```sh
+brew tap jhnmks/tap
+brew trust jhnmks/tap        # Homebrew 7 asks before loading third-party casks
+brew install --cask filerouter
+```
+
+Then open FileRouter once and allow it (see step 3 below).
+
+| | What happens |
+|---|---|
+| `brew uninstall --cask filerouter` | First puts every file type FileRouter manages back to how it was before FileRouter, then removes the app. Your choices stay in `~/.config/filerouter`. |
+| `brew uninstall --zap --cask filerouter` | The same, and also deletes your choices and FileRouter's history. |
+| `brew upgrade --cask filerouter` | **Also puts your file types back first**, because Homebrew removes the old copy before installing the new one. Your choices are kept: after upgrading, open FileRouter and click **Review and Apply** to set them again. |
+
+**By hand:**
 
 1. Download the latest `FileRouter-<version>.zip` from [Releases](../../releases) and unzip it.
 2. Move `FileRouter.app` to `/Applications`. Keep it there, because macOS remembers where the helper is.
@@ -53,8 +75,7 @@ scripts/install.sh   # copies it to /Applications
 ## Known limitations
 
 - Finder may keep showing a file's old icon until you log out, even though it already opens in the new app.
-- Deleting the app doesn't undo its settings by itself. Before removing FileRouter, choose **⋯ › Stop Managing All Types…** and apply: every type FileRouter manages goes back to how it was before FileRouter (types other apps changed since are left alone). One **Undo** only reverses the last apply.
-- `.ts` (TypeScript) isn't in any category, because macOS also uses it for MPEG video.
+- Remove FileRouter with **More › Uninstall FileRouter…**, not by dragging it to the Trash (or `brew uninstall`): that puts every file type back first. Dragging it away leaves the settings in place, and files without an extension stop opening.
 
 ## Acknowledgements
 

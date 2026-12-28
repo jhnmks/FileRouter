@@ -19,6 +19,8 @@ let usage = """
       restore <id> [--yes]   emergency: write a whole snapshot back
       restore initial        every managed type back to how it was before FileRouter (conflict-safe)
       snapshot [note]        save a snapshot of LSHandlers now (FileRouter's own files only)
+      prepare-uninstall [--yes]
+                             before deleting the app: put every managed type back (Homebrew runs this)
 
     Every command accepts --help. Exit status: 0 success, 1 failure, 2 wrong usage.
     """
@@ -36,6 +38,7 @@ let commandHelp: [String: String] = [
     "finish": "filerouter finish [--yes]\n  Finishes an apply or undo that was interrupted.",
     "restore": "filerouter restore <snapshot-id> [--yes]\n  Emergency: writes a whole snapshot back, overwriting everything since.\nfilerouter restore initial [--yes]\n  Every managed type goes back to how it was before FileRouter; types others changed are left alone.",
     "snapshot": "filerouter snapshot [note]\n  Saves a snapshot of the LaunchServices settings now.",
+    "prepare-uninstall": "filerouter prepare-uninstall [--yes]\n  Puts every file type FileRouter manages back to how it was before FileRouter and makes macOS forget\n  FileRouter Helper, so the app can be deleted safely. Your choices stay in the settings file.\n  Homebrew runs this on `brew uninstall` and `brew upgrade`.",
 ]
 
 /// Allowed arguments per command: (accepts --yes, number of positional arguments).
@@ -43,7 +46,7 @@ let shapes: [String: (Bool, ClosedRange<Int>)] = [
     "status": (false, 0...0), "groups": (false, 0...0), "plan": (false, 0...0), "list": (false, 0...1),
     "snapshots": (false, 0...0), "why": (false, 1...1), "resolve": (false, 0...10_000),
     "apply": (true, 0...0), "undo": (true, 0...0), "finish": (true, 0...0), "restore": (true, 1...1),
-    "snapshot": (false, 0...1),
+    "snapshot": (false, 0...1), "prepare-uninstall": (true, 0...0),
 ]
 
 let args = CommandLine.arguments.dropFirst()
@@ -85,6 +88,7 @@ do {
     case "undo": try ApplyCommands.undo(yes: opts.yes)
     case "finish": try ApplyCommands.finish(yes: opts.yes)
     case "restore": try WriteCommands.restore(id: opts.positional[0], yes: opts.yes)
+    case "prepare-uninstall": try ApplyCommands.prepareUninstall(yes: opts.yes)
     default: break
     }
 } catch {

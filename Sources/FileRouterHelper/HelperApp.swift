@@ -2,6 +2,7 @@ import AppKit
 import FileRouterCore
 import FileRouterPlatform
 import os
+import UniformTypeIdentifiers
 
 /// Started by macOS when it has a file for us. Sends each file on, then quits.
 /// No window, no Dock icon (LSUIElement), never runs in the background.
@@ -56,9 +57,19 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
                     continue
                 }
                 // Read off the main thread, with a time limit, so a slow disk can't freeze the helper.
-                let kind = await Self.kind(of: url)
-                // A broken settings file must not lose or misroute files: show them in Finder.
-                let decision = config == nil ? .reveal(reason: .brokenConfig) : router.decide(kind, isInstalled: installed)
+                let (kind, isVideo) = await Self.inspect(url)
+                let decision: RouteDecision
+                if config == nil {
+                    // A broken settings file must not lose or misroute files: show them in Finder.
+                    decision = .reveal(reason: .brokenConfig)
+                } else if let route = Catalog.smartRoutes[url.pathExtension.lowercased()] {
+                    // .ts: video to the Video app, TypeScript (anything else) to the Source Code app.
+                    decision = router.decideSmart(
+                        route, isVideo: isVideo, systemVideoApp: Self.systemApp(for: "public.mpeg-2-transport-stream"),
+                        systemTextApp: Self.systemTextEditor(), isInstalled: installed)
+                } else {
+                    decision = router.decide(kind, isInstalled: installed)
+                }
                 log.info("batch \(batch): \(url.lastPathComponent, privacy: .private) kind=\(kind.rawValue, privacy: .public) -> \(decision.description, privacy: .public)")
                 switch decision {
                 case .open(let bundleID, _): byApp[bundleID, default: []].append(url)
@@ -112,18 +123,35 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Text or binary, read in the background. Gives up after `readTimeout`.
-    static func kind(of url: URL) async -> ContentKind {
-        await withTaskGroup(of: ContentKind?.self) { group in
-            group.addTask { await Task.detached { FileHead.kind(of: url) }.value }
+    /// Text or binary, and whether it's MPEG transport-stream video. Read in the background; gives
+    /// up after `readTimeout` (then: unreadable, not video).
+    static func inspect(_ url: URL) async -> (ContentKind, Bool) {
+        await withTaskGroup(of: (ContentKind, Bool)?.self) { group in
+            group.addTask {
+                await Task.detached { () -> (ContentKind, Bool) in
+                    guard let head = FileHead.read(url) else { return (.unreadable, false) }
+                    return (Sniffer.classify(head), Sniffer.isMPEGTransportStream(head))
+                }.value
+            }
             group.addTask {
                 try? await Task.sleep(for: readTimeout)
                 return nil
             }
             let first = await group.next() ?? nil
             group.cancelAll()
-            return first ?? .unreadable
+            return first ?? (.unreadable, false)
         }
+    }
+
+    /// The first app macOS offers for a type, other than the helper. TextEdit if there is none.
+    static func systemApp(for uti: String) -> String {
+        guard let type = UTType(uti) else { return RouterConfig.fallbackEditor }
+        for url in NSWorkspace.shared.urlsForApplications(toOpen: type) {
+            if let id = Bundle(url: url)?.bundleIdentifier, id.caseInsensitiveCompare(Identity.helperBundleID) != .orderedSame {
+                return id
+            }
+        }
+        return RouterConfig.fallbackEditor
     }
 
     /// The app macOS opens plain text with, never the helper itself. TextEdit if there is none.

@@ -141,7 +141,7 @@ private func keyFor(_ ext: String) -> HandlerKey? {
         let all = Catalog.groups.flatMap(\.extensions)
         let settable = Catalog.groups.filter { !$0.isReadOnly }.flatMap(\.extensions)
         #expect(settable.allSatisfy { Catalog.forbiddenReason($0) == nil })
-        #expect(!all.contains("ts"))
+        #expect(all.filter { $0 == "ts" }.count == 1 && Catalog.smartRoutes["ts"] != nil)  // .ts only with content routing
         #expect(!all.contains("html"))
         #expect(Set(all).count == all.count)
     }

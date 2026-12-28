@@ -25,11 +25,16 @@ enum ApplyCommands {
         let label = exts.isEmpty
             ? TypeResolver.label(for: c.key) : exts.map { $0.isEmpty ? "(no extension)" : ".\($0)" }.joined(separator: " ")
         let config = (try? ConfigStore().load()) ?? RouterConfig()
+        let route = exts.lazy.compactMap { Catalog.smartRoutes[$0] }.first
         let s = ChangeSummary.make(
             c, extensions: exts, actual: actual, isRelease: planned.isRelease(c.key),
-            helperBundleID: Identity.helperBundleID, helperEditor: config.helperEditor)
+            helperBundleID: Identity.helperBundleID,
+            helperEditor: route.map { config.groups[$0.textGroup] } ?? config.helperEditor)
         let from = s.from ?? "no app"
-        let to = s.to ?? "macOS decides"
+        var to = s.to ?? "macOS decides"
+        if let route, !planned.isRelease(c.key), c.after.first?.roleAll?.lowercased() == Identity.helperBundleID {
+            to += ", video -> " + (config.groups[route.videoGroup] ?? "macOS's video app") + "  (checked per file by FileRouter Helper)"
+        }
         switch s.kind {
         case .release: return "\(label): \(from) -> \(to)  (no longer managed; back to how it was before FileRouter)"
         case .lockIn: return "\(label): \(to)  (already opens there; lock in)"
@@ -47,7 +52,7 @@ enum ApplyCommands {
             warn("\(TypeResolver.label(for: key)): \(app) isn't installed, left as it is")
         }
         if planned.changes.isEmpty && planned.choicesChanged { print("   only your choices change; no file type changes") }
-        if planned.needsHelper {
+        if planned.changes.contains(where: { $0.key == Desired.noExtensionKey && !planned.isRelease($0.key) }) {
             print("files without an extension go through FileRouter Helper -> \(config.helperEditor ?? "macOS's text editor")")
         }
     }
@@ -102,6 +107,33 @@ enum ApplyCommands {
         guard try confirm("Finish it?", yes: yes) else { return print("cancelled") }
         _ = try engine.finishPending { print("-> \($0)") }
         ok("finished")
+    }
+
+    /// Before the app is deleted (Homebrew runs this on `brew uninstall` and `brew upgrade`):
+    /// every type FileRouter manages goes back to how it was before FileRouter, and macOS forgets the
+    /// helper. Your choices stay in the settings file, so applying again later restores them.
+    static func prepareUninstall(yes: Bool) throws {
+        let engine = engine()
+        let config: RouterConfig
+        do {
+            config = try ConfigStore().load()
+        } catch {
+            throw CLIError("\(error)\nFix the settings file first, or open FileRouter and choose Uninstall FileRouter…")
+        }
+        let planned = try engine.plan(Engine.releasingAll(config))
+        if planned.changes.isEmpty {
+            print("FileRouter manages no file types; nothing to put back.")
+        } else {
+            print("These file types go back to how they were before FileRouter:")
+            let actual = engine.actualApps(for: Array(Set(planned.changes.flatMap { planned.extensions(for: $0.key) })))
+            printPlan(Engine.releasingAll(config), actual, planned)
+            guard try confirm("Put them back?", yes: yes) else { return print("cancelled") }
+        }
+        let report = try engine.prepareUninstall(config, approved: planned, deleteData: false) { print("-> \($0)") }
+        ok("\(report.apply.changes.count) file type(s) put back; \(report.apply.skippedReleases.count) left alone (changed by other apps)")
+        if report.keptConfig != nil {
+            ok("your choices are kept in \(Paths().configFile.path); open FileRouter and Review and Apply to set them again")
+        }
     }
 
     static func groups() throws {

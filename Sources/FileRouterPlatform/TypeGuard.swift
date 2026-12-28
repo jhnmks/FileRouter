@@ -54,9 +54,13 @@ public enum TypeGuard {
     /// Last check before writing. Releases that put back earlier entries are always allowed;
     /// this is for entries FileRouter itself creates.
     public static func reason(forKey key: HandlerKey, writing bundleID: String) -> String? {
+        let toHelper = bundleID.caseInsensitiveCompare(Identity.helperBundleID) == .orderedSame
         if key == Desired.noExtensionKey {
-            return bundleID.caseInsensitiveCompare(Identity.helperBundleID) == .orderedSame
-                ? nil : "Files without an extension may only go to FileRouter Helper."
+            return toHelper ? nil : "Files without an extension may only go to FileRouter Helper."
+        }
+        if toHelper {
+            let smart = Catalog.smartRoutes.keys.contains { TypeResolver.key(for: $0) == key }
+            return smart ? nil : "Only files without an extension and .ts go to FileRouter Helper."
         }
         switch key {
         case .tag(let tag, let cls) where cls == LSKeys.filenameExtension:

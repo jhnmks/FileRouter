@@ -38,6 +38,9 @@ struct MainView: View {
                         description: Text("Pick a kind of file on the left to choose the app that opens it."))
                 }
             }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let notice = model.helperNotice { HelperNoticeBar(text: notice) }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if model.hasPendingWork { PendingBar() }
             }
@@ -60,6 +63,8 @@ struct MainView: View {
             case .changes: ChangesSheet()
             case .addExtension(let groupID): AddExtensionSheet(groupID: groupID)
             case .guide: GuideSheet()
+            case .history: HistorySheet()
+            case .quickChoose: QuickChooseSheet()
             }
         }
         .alert(
@@ -457,6 +462,14 @@ private struct Toolbar: ToolbarContent {
             .help("Undo the last change FileRouter applied")
 
             Button {
+                model.showHistory()
+            } label: {
+                Label("History", systemImage: "clock.arrow.circlepath")
+            }
+            .disabled(model.isBusy)
+            .help("Every change FileRouter made, with Undo Back to Here")
+
+            Button {
                 model.refresh()
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
@@ -471,6 +484,8 @@ private struct Toolbar: ToolbarContent {
                 Button("Refresh File Icons…", systemImage: "arrow.triangle.2.circlepath") { model.refreshFinderIcons() }
                 Divider()
                 Button("Stop Managing All Types…", systemImage: "arrow.counterclockwise") { model.stopManagingAll() }
+                Divider()
+                Button("Uninstall FileRouter…", systemImage: "trash") { model.beginUninstall() }
                     .help("Every type FileRouter manages goes back to how it was before FileRouter. Types other apps changed since are left alone. You'll review it first.")
             } label: {
                 Label("More", systemImage: "ellipsis.circle")
@@ -667,6 +682,29 @@ private struct HelperStatusLine: View {
         } icon: {
             Image(systemName: symbol).foregroundStyle(tint)
         }
+    }
+}
+
+// MARK: Helper notice
+
+/// After FileRouter was moved and set its helper up again (or couldn't).
+private struct HelperNoticeBar: View {
+    @Environment(AppModel.self) private var model
+    let text: String
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundStyle(.tint)
+                Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("OK") { model.dismissHelperNotice() }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 8)
+            Divider()
+        }
+        .background(.bar)
     }
 }
 

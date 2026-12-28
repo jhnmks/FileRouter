@@ -33,6 +33,12 @@ struct GuideSheet: View {
                         Legend(icon: "hand.raised", tint: .accentColor, title: "Some things are never touched", text: "Your web browser, web pages, apps and installers.")
                         Legend(icon: "moon.zzz", tint: .accentColor, title: "Nothing in the background", text: "No login items, no data collection, no network access.")
                     }
+                    GuideSection(title: "More Ways to Use It", symbol: "sparkles") {
+                        Legend(icon: "cursorarrow.click.2", tint: .accentColor, title: "From Finder", text: "Right-click a file › Services › Always Open This Kind With… to pick its app without opening this window.")
+                        Legend(icon: "clock.arrow.circlepath", tint: .accentColor, title: "History", text: "Every change FileRouter made. Undo Back to Here reverses a change and everything newer.")
+                        Legend(icon: "chevron.left.forwardslash.chevron.right", tint: .accentColor, title: ".ts files", text: "TypeScript and video share .ts. FileRouter checks each file: video opens in your Video app, TypeScript in your Source Code app.")
+                        Legend(icon: "trash", tint: .accentColor, title: "Uninstall", text: "More › Uninstall FileRouter… puts every file type back before removing the app. Don't just drag it to the Trash.")
+                    }
                     GuideSection(title: "Good to Know", symbol: "lightbulb") {
                         Legend(icon: "photo.on.rectangle", tint: .secondary, title: "Finder icons can lag behind", text: "Files open in the new app right away, but Finder may keep old icons until you log out. Try More > Refresh File Icons.")
                         Legend(icon: "exclamationmark.triangle", tint: .secondary, title: "Shared extensions", text: "Some extensions mean two things, like .key (Keynote and private keys). FileRouter warns you on those rows.")

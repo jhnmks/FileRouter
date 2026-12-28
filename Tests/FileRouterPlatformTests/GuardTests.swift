@@ -44,6 +44,9 @@ import Testing
         #expect(TypeGuard.reason(forKey: Desired.noExtensionKey, writing: "dev.zed.zed") != nil)
         #expect(TypeGuard.reason(forKey: Desired.noExtensionKey, writing: Identity.helperBundleID) == nil)
         #expect(TypeGuard.reason(forKey: .type("public.json"), writing: "dev.zed.zed") == nil)
+        // The helper may take .ts, but nothing else besides files without an extension.
+        #expect(TypeGuard.reason(forKey: .type("public.mpeg-2-transport-stream"), writing: Identity.helperBundleID) == nil)
+        #expect(TypeGuard.reason(forKey: .type("public.json"), writing: Identity.helperBundleID) != nil)
     }
 
     @Test func handEditedConfigCantReachForbiddenTypes() {

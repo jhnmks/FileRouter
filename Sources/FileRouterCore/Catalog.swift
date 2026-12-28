@@ -51,7 +51,7 @@ public enum Catalog {
             id: "code", title: "Source Code", summary: "Programming languages and stylesheets",
             symbol: "chevron.left.forwardslash.chevron.right",
             extensions: [
-                "py", "pyw", "js", "mjs", "cjs", "jsx", "tsx", "java", "kt", "kts", "scala", "groovy",
+                "py", "pyw", "js", "mjs", "cjs", "ts", "jsx", "tsx", "java", "kt", "kts", "scala", "groovy",
                 "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "m", "mm", "cs", "go", "rs", "swift", "rb",
                 "php", "pl", "lua", "dart", "zig", "nim", "ex", "hs", "clj", "elm", "sql", "css", "scss",
                 "sass", "less", "vue", "svelte",
@@ -130,7 +130,7 @@ public enum Catalog {
     /// Allowed, but the extension is shared with a different kind of file (video, keys, binaries)
     /// that would follow the same app. Shared with other *text* formats doesn't count: an editor opens those fine.
     public static let warnings: [String: String] = [
-        "ts": ".ts is also MPEG video. Video files with .ts would open in this app too.",
+        "ts": ".ts is also MPEG video. FileRouter Helper checks each file: video goes to your Video app, TypeScript to this app.",
         "key": ".key is also used for private key files. Those would open in this app too.",
         "obj": ".obj is also used for compiled object files. Those would open in this app too.",
         "pem": ".pem certificates would no longer open in Keychain Access.",
@@ -160,6 +160,17 @@ public enum Catalog {
     }
 
     public static func group(_ id: String) -> TypeGroup? { groups.first { $0.id == id } }
+
+    /// Extensions macOS uses for two different kinds of file. FileRouter Helper looks inside each
+    /// file and sends it to the app of the matching category (roadmap task 4).
+    public struct SmartRoute: Sendable, Hashable {
+        /// Category whose app opens text files (and whose app chooses the route).
+        public let textGroup: String
+        /// Category whose app opens video files.
+        public let videoGroup: String
+    }
+
+    public static let smartRoutes: [String: SmartRoute] = ["ts": SmartRoute(textGroup: "code", videoGroup: "video")]
 
     public enum ExtensionCheck: Sendable, Equatable {
         case ok(String)

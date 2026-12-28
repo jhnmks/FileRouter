@@ -31,6 +31,10 @@ public enum Desired {
         func add(_ ext: String, _ key: HandlerKey, _ app: String, override: Bool) {
             // Only the "files without an extension" category may produce public.data.
             guard key != noExtensionKey || ext.isEmpty else { return }
+            // Only those files and smart extensions (.ts) may go to the helper.
+            if app.caseInsensitiveCompare(helperBundleID) == .orderedSame {
+                guard ext.isEmpty || Catalog.smartRoutes[ext] != nil else { return }
+            }
             if override || state.handlers[key] == nil { state.handlers[key] = app }
             if !(state.extensions[key] ?? []).contains(ext) { state.extensions[key, default: []].append(ext) }
         }
@@ -43,7 +47,9 @@ public enum Desired {
             }
             for ext in config.extensions(of: group)
             where config.overrides[ext] == nil && !config.excluded.contains(ext) {
-                if let key = keyFor(ext) { add(ext, key, app, override: false) }
+                guard let key = keyFor(ext) else { continue }
+                // .ts: video and TypeScript share it; the helper sends each file to the right app.
+                add(ext, key, Catalog.smartRoutes[ext] != nil ? helperBundleID : app, override: false)
             }
         }
         for ext in config.overrides.keys.sorted() where !config.excluded.contains(ext) {

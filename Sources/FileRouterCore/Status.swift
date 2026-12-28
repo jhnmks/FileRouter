@@ -53,11 +53,21 @@ public struct StatusContext: Sendable {
             return savedDesired.handlers[key] != nil ? .releasing(now: now) : .unmanaged(now: now)
         }
         let applied = savedDesired.handlers[key]
-        // For files without an extension the type always points at the helper; what changes is
-        // the editor it forwards to (audit H7).
-        let chosen = noExt ? (draft.helperEditor ?? "") : wanted
-        if !noExt, missingApps.contains(wanted.lowercased()) { return .appMissing(chosen: wanted) }
-        let editorChanged = noExt && draft.helperEditor?.lowercased() != saved.helperEditor?.lowercased()
+        let route = Catalog.smartRoutes[ext]
+        let viaHelper = wanted.caseInsensitiveCompare(helperBundleID) == .orderedSame
+        // For files without an extension (and .ts) the type points at the helper; what changes is
+        // the app it forwards to (audit H7).
+        let chosen: String = {
+            if noExt { return draft.helperEditor ?? "" }
+            if viaHelper, let route { return draft.groups[route.textGroup] ?? "" }
+            return wanted
+        }()
+        if !viaHelper, missingApps.contains(wanted.lowercased()) { return .appMissing(chosen: wanted) }
+        var editorChanged = noExt && draft.helperEditor?.lowercased() != saved.helperEditor?.lowercased()
+        if viaHelper, let route {
+            editorChanged = draft.groups[route.textGroup]?.lowercased() != saved.groups[route.textGroup]?.lowercased()
+                || draft.groups[route.videoGroup]?.lowercased() != saved.groups[route.videoGroup]?.lowercased()
+        }
         if applied?.lowercased() != wanted.lowercased() || editorChanged {
             return .pending(now: now, chosen: chosen)
         }
@@ -141,7 +151,8 @@ public struct ChangeSummary: Sendable, Equatable {
         helperBundleID: String, helperEditor: String?
     ) -> ChangeSummary {
         let written = change.after.first?.roleAll?.lowercased()
-        let viaHelper = change.key == Desired.noExtensionKey && written == helperBundleID.lowercased()
+        // For files without an extension and .ts, the helper forwards: show where files end up.
+        let viaHelper = written == helperBundleID.lowercased()
         let changing = extensions.first { actual[$0] != written } ?? extensions.first
         let from = changing.flatMap { actual[$0] }
         let kind: Kind

@@ -46,6 +46,17 @@ public enum Sniffer {
         return Double(highControls) / Double(bytes.count) < legacyHighControlThreshold ? .text : .binary
     }
 
+    /// MPEG transport stream video: a 0x47 sync byte at the start of every 188-byte packet
+    /// (192 for Blu-ray M2TS, where each packet has a 4-byte prefix).
+    public static func isMPEGTransportStream(_ head: Data) -> Bool {
+        let b = [UInt8](head.prefix(defaultLimit))
+        func synced(start: Int, step: Int) -> Bool {
+            let positions = Array(stride(from: start, to: b.count, by: step).prefix(8))
+            return positions.count >= 3 && positions.allSatisfy { b[$0] == 0x47 }
+        }
+        return synced(start: 0, step: 188) || synced(start: 4, step: 192)
+    }
+
     /// Formats that are binary even when their first bytes happen to be readable text.
     static func hasBinarySignature(_ b: [UInt8]) -> Bool {
         let prefixes: [[UInt8]] = [

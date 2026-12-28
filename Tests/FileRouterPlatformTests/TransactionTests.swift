@@ -227,6 +227,72 @@ import Testing
         #expect(try box.entries() == [scheme])
     }
 
+    /// Roadmap 1: a moved app re-registers its helper, but only when files without an extension use it.
+    @Test func movedAppReregistersHelperOnlyWhenInUse() throws {
+        let box = try Sandbox()
+        let helper = URL(fileURLWithPath: "/Applications/FileRouter.app/Contents/Helpers/FileRouter Helper.app")
+        let engine = box.engine(helper: helper)
+        try box.seed([scheme])
+        #expect(engine.repairHelperIfMoved() == .notNeeded)
+
+        try box.seed([scheme, HandlerEntry.make(Desired.noExtensionKey, roleAll: Identity.helperBundleID)])
+        #expect(engine.repairHelperIfMoved() == .reregistered(previous: nil))
+        #expect(engine.helperStatus().isCurrent)
+        #expect(engine.repairHelperIfMoved() == .notNeeded)
+    }
+
+    /// Roadmap 2 / safety rule 9: uninstall releases everything, unregisters the helper, keeps or
+    /// deletes the user's data as asked.
+    @Test func uninstallReleasesEverythingAndKeepsChoices() throws {
+        let box = try Sandbox()
+        try box.seed([scheme])
+        let engine = box.engine()
+        try ConfigStore(paths: box.paths).save(zedConfig)
+        _ = try engine.apply(zedConfig)
+        let plan = try engine.plan(Engine.releasingAll(zedConfig))
+        let report = try engine.prepareUninstall(zedConfig, approved: plan, deleteData: false)
+        #expect(try box.entries() == [scheme])
+        #expect(report.keptConfig != nil)
+        #expect(try ConfigStore(paths: box.paths).load() == zedConfig)
+    }
+
+    @Test func uninstallCanDeleteEverything() throws {
+        let box = try Sandbox()
+        try box.seed([scheme])
+        let engine = box.engine()
+        _ = try engine.apply(zedConfig)
+        let plan = try engine.plan(Engine.releasingAll(zedConfig))
+        _ = try engine.prepareUninstall(zedConfig, approved: plan, deleteData: true)
+        #expect(try box.entries() == [scheme])
+        #expect(!FileManager.default.fileExists(atPath: box.paths.stateDirectory.path))
+        #expect(try ConfigStore(paths: box.paths).readRaw() == nil)
+    }
+
+    /// Roadmap 3: undo several changes back to a chosen one.
+    @Test func undoBackToAnOlderChange() throws {
+        let box = try Sandbox()
+        try box.seed([scheme])
+        let engine = box.engine()
+        _ = try engine.apply(RouterConfig(groups: ["pdf": "com.apple.Preview"]))
+        let afterFirst = try box.entries()
+        _ = try engine.apply(RouterConfig(groups: ["pdf": "com.apple.Preview", "config": "dev.zed.Zed"]))
+        var third = RouterConfig(groups: ["pdf": "com.apple.Preview", "config": "dev.zed.Zed"])
+        third.binaryAction = .editor
+        _ = try engine.apply(third)
+
+        let history = try engine.history()
+        #expect(history.count == 3)
+        let second = history[1].id
+        let toUndo = try engine.recordsToUndo(backTo: second).map(\.id)
+        #expect(toUndo == [history[0].id, second])
+        // A stale list is refused.
+        #expect(throws: EngineError.self) { try engine.undoBack(to: second, shown: [second]) }
+        _ = try engine.undoBack(to: second, shown: toUndo)
+        #expect(try box.entries() == afterFirst)
+        #expect(try ConfigStore(paths: box.paths).load() == RouterConfig(groups: ["pdf": "com.apple.Preview"]))
+        #expect(try engine.history().filter { !$0.isUndone }.count == 1)
+    }
+
     @Test func oldRecordsStillLoadAsComplete() throws {
         let box = try Sandbox()
         let old = """

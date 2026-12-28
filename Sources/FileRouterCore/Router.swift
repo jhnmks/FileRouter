@@ -13,6 +13,10 @@ public enum RouteReason: String, Sendable, Equatable {
     case noApp
     /// The settings file couldn't be read; files are shown in Finder rather than guessed at.
     case brokenConfig
+    /// A smart extension (.ts) that turned out to be video.
+    case video
+    /// A smart extension (.ts) that turned out to be text (TypeScript).
+    case code
 }
 
 public enum RouteDecision: Sendable, Equatable, CustomStringConvertible {
@@ -60,6 +64,18 @@ public struct Router: Sendable {
             // Unreadable files go to the editor so it can show its own permission error.
             return resolve(editor, reason: .editor, isInstalled: isInstalled)
         }
+    }
+
+    /// A file with a smart extension (.ts): video goes to the video category's app, everything else
+    /// to the text category's app. A category with no app falls back to macOS's choice for that kind.
+    public func decideSmart(
+        _ route: Catalog.SmartRoute, isVideo: Bool, systemVideoApp: String, systemTextApp: String,
+        isInstalled: (String) -> Bool
+    ) -> RouteDecision {
+        let app = isVideo
+            ? config.groups[route.videoGroup] ?? systemVideoApp
+            : config.groups[route.textGroup] ?? systemTextApp
+        return resolve(app, reason: isVideo ? .video : .code, isInstalled: isInstalled)
     }
 
     private func resolve(_ target: String, reason: RouteReason, isInstalled: (String) -> Bool) -> RouteDecision {

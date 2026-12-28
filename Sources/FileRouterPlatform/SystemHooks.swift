@@ -15,6 +15,8 @@ public struct SystemHooks: Sendable {
     public let wait: @Sendable (Double) -> Void
     /// macOS's own way to set a default (asks the user to confirm). Bundle ID, type identifier.
     public let setDefault: @Sendable (String, String) async throws -> Void
+    /// Makes LaunchServices forget an app (used by uninstall).
+    public let unregister: @Sendable (URL) -> Void
 
     public init(
         isLive: Bool = false,
@@ -22,8 +24,10 @@ public struct SystemHooks: Sendable {
         registerHelper: @escaping @Sendable (URL) -> Bool,
         registeredHelper: @escaping @Sendable () -> URL?,
         wait: @escaping @Sendable (Double) -> Void,
-        setDefault: @escaping @Sendable (String, String) async throws -> Void = { _, _ in }
+        setDefault: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
+        unregister: @escaping @Sendable (URL) -> Void = { _ in }
     ) {
+        self.unregister = unregister
         self.isLive = isLive
         self.restartLSD = restartLSD
         self.registerHelper = registerHelper
@@ -43,5 +47,15 @@ public struct SystemHooks: Sendable {
                 throw CocoaError(.fileNoSuchFile)
             }
             try await NSWorkspace.shared.setDefaultApplication(at: app, toOpen: type)
+        },
+        unregister: { url in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath:
+                "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+            p.arguments = ["-u", url.path]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            p.waitUntilExit()
         })
 }

@@ -37,6 +37,23 @@ struct ChangeRow: Identifiable {
     var isLockIn: Bool { kind == .lockIn }
 }
 
+/// One snapshot for the History sheet: when it was taken, why, and how many entries it holds.
+struct SnapshotInfo: Identifiable {
+    let id: String
+    let date: Date?
+    let note: String
+    let entries: Int
+    var isInitial: Bool { id == SnapshotStore.initialID }
+}
+
+/// A file picked in Finder: its extension, the category it's in (if any), and why it can't be set.
+struct QuickTarget {
+    let url: URL
+    let ext: String
+    let groupID: String?
+    let refusal: String?
+}
+
 enum AppChoice: Hashable {
     case inherit
     case unset
@@ -48,12 +65,16 @@ enum Flow: Identifiable {
     case changes
     case addExtension(String)
     case guide
+    case history
+    case quickChoose
 
     var id: String {
         switch self {
         case .changes: "changes"
         case .addExtension(let g): "add-\(g)"
         case .guide: "guide"
+        case .history: "history"
+        case .quickChoose: "quick"
         }
     }
 }
@@ -68,6 +89,10 @@ enum Stage {
     /// An apply or undo stopped midway (quit, crash, failed restart). Offer to finish or undo it.
     case recovery(JournalRecord)
     case asked([Engine.AskResult])
+    /// Uninstall: review what goes back before FileRouter removes itself.
+    case uninstallReview
+    /// Uninstall finished; the app is in the Trash and quits when the sheet closes.
+    case uninstalled(String)
 }
 
 @MainActor
@@ -148,6 +173,7 @@ final class AppModel {
             resolver: hasCLI ? Resolvers.child(executable: cli) : Resolvers.inProcess)
         Self.current = self
         loadConfig()
+        repairHelperIfMoved()
         refresh()
         if let pending = try? engine.pendingRecord() {
             stage = .recovery(pending)
@@ -160,6 +186,42 @@ final class AppModel {
     }
 
     private static let guideShownKey = "didShowGuide"
+
+    /// The file picked with Finder's "Always Open This Kind With…".
+    var quickTarget: QuickTarget?
+
+    /// The History sheet: every record newest first, and the snapshot names.
+    var history: [JournalRecord] = []
+    var snapshots: [SnapshotInfo] = []
+
+    /// Uninstall review: the release plan and its rows, and whether to delete settings and history.
+    @ObservationIgnored var uninstallPlan: PlannedApply?
+    var uninstallRows: [ChangeRow] = []
+    var uninstallDeletesData = false
+
+    /// Shown once after FileRouter re-registered its helper because the app was moved.
+    private(set) var helperNotice: String?
+
+    func dismissHelperNotice() { helperNotice = nil }
+
+    /// If FileRouter was moved, point macOS at the helper inside this copy (roadmap task 1).
+    private func repairHelperIfMoved() {
+        let engine = engine
+        Task {
+            let result = await Task.detached { engine.repairHelperIfMoved() }.value
+            switch result {
+            case .notNeeded: return
+            case .reregistered(let previous):
+                let gone = previous.map { !FileManager.default.fileExists(atPath: $0.path) } ?? true
+                helperNotice = gone
+                    ? "FileRouter was moved, so it set up its helper again here. Files without an extension keep working."
+                    : "FileRouter now uses the helper in this copy. Another copy is still at \(previous!.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path); you can delete it."
+            case .failed(let why):
+                helperNotice = "Files without an extension may not open: \(why)"
+            }
+            refresh()
+        }
+    }
 
     func showGuide() {
         guard !isBusy else { return }
@@ -316,6 +378,13 @@ final class AppModel {
         return changes.contains { row in keys.contains(row.key) }
     }
 
+    /// Where the helper sends files of these extensions: the Source Code app for .ts, the chosen
+    /// editor for files without an extension.
+    func helperTarget(for exts: [String]) -> String? {
+        if let route = exts.lazy.compactMap({ Catalog.smartRoutes[$0] }).first { return draft.groups[route.textGroup] }
+        return draft.helperEditor
+    }
+
     /// Other extensions that always change together with this one (one macOS type).
     func linked(_ ext: String) -> [String] {
         Linking.siblings(of: ext, in: draft, keyFor: TypeResolver.key(for:))
@@ -333,6 +402,12 @@ final class AppModel {
         var parts: [String] = []
         if draft.excluded.contains(f.ext) { parts.append("not set, macOS decides") }
         else if draft.overrides[f.ext] != nil { parts.append("own app") }
+        if let route = Catalog.smartRoutes[f.ext], draft.overrides[f.ext] == nil, !draft.excluded.contains(f.ext),
+            draft.groups[route.textGroup] != nil
+        {
+            let video = draft.groups[route.videoGroup].map { name(for: $0) } ?? "macOS's video app"
+            parts.append("checked per file: video goes to \(video)")
+        }
         let siblings = linked(f.ext)
         if !siblings.isEmpty { parts.append("linked with " + siblings.map { ".\($0)" }.joined(separator: " ")) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -672,7 +747,7 @@ final class AppModel {
         let exts = planned.extensions(for: change.key)
         let summary = ChangeSummary.make(
             change, extensions: exts, actual: actual, isRelease: planned.isRelease(change.key),
-            helperBundleID: Identity.helperBundleID, helperEditor: draft.helperEditor)
+            helperBundleID: Identity.helperBundleID, helperEditor: helperTarget(for: exts))
         let label = change.key == Desired.noExtensionKey
             ? "Files without extension"
             : (exts.isEmpty ? TypeResolver.label(for: change.key) : exts.map { "." + $0 }.joined(separator: "  "))
@@ -682,7 +757,8 @@ final class AppModel {
         return ChangeRow(
             id: change.key.description, key: change.key, extensions: exts, label: label, uti: uti, ext: first,
             from: summary.from, to: summary.to,
-            viaHelper: change.key == Desired.noExtensionKey && summary.kind != .release,
+            viaHelper: summary.kind != .release
+                && planned.desired.handlers[change.key]?.caseInsensitiveCompare(Identity.helperBundleID) == .orderedSame,
             kind: summary.kind, warnings: exts.compactMap { Catalog.warnings[$0] })
     }
 

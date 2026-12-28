@@ -3,7 +3,15 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let services = ServiceProvider()
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Finder › right-click a file › Services › "Always Open This Kind With…" (roadmap task 5).
+        NSApp.servicesProvider = services
+        NSUpdateDynamicServices()
+    }
 
     /// Quitting in the middle of an apply or undo would leave it unfinished.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -18,6 +26,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.addButton(withTitle: "OK")
         alert.runModal()
         return .terminateCancel
+    }
+}
+
+/// Receives the Finder service. The selector name matches `NSMessage` in Info-App.plist.
+@MainActor
+final class ServiceProvider: NSObject {
+    @objc func alwaysOpenWith(_ pasteboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard let url = urls.first else {
+            error.pointee = "No file was selected." as NSString
+            return
+        }
+        NSApp.activate()
+        AppModel.current?.quickChoose(url)
     }
 }
 
@@ -37,6 +59,10 @@ struct FileRouterApp: App {
         .defaultSize(width: 980, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {}
+            CommandGroup(after: .appSettings) {
+                Button("Uninstall FileRouter…") { model.beginUninstall() }
+                    .disabled(model.isBusy)
+            }
             CommandGroup(replacing: .help) {
                 Button("FileRouter Guide") { model.showGuide() }
                     .keyboardShortcut("?", modifiers: .command)
@@ -44,6 +70,9 @@ struct FileRouterApp: App {
             }
             CommandGroup(after: .undoRedo) {
                 Divider()
+                Button("History…") { model.showHistory() }
+                    .keyboardShortcut("y")
+                    .disabled(model.isBusy)
                 Button("Undo Last Apply…") { model.beginUndo() }
                     .keyboardShortcut("z", modifiers: [.command, .option])
                     .disabled(!model.canUndo || model.isBusy)
