@@ -35,22 +35,23 @@ enum ReadCommands {
         } else {
             for e in dataEntries { print("   entry: \(e)") }
         }
-        let probe = try makeProbe(named: "probe-no-extension")
+        let probe = try Probes.url(for: "")
         print("   a double-click opens: \(LaunchServicesControl.defaultAppBundleID(forFile: probe) ?? "nothing")")
 
-        heading("Leftovers")
-        let zedHelper = disk.filter { $0.roles.values.contains("local.open-in-zed") }
-        print("   entries pointing to local.open-in-zed: \(zedHelper.count)")
+        heading("FileRouter state (\(paths.stateDirectory.path))")
         let ours = disk.filter { $0.roles.values.contains { $0.hasPrefix(Identity.appBundleID) } }
         print("   entries pointing to FileRouter: \(ours.count)")
-        let test = Planner.matches(.fileExtension(SelfTest.testExtension), in: disk)
-        print("   .\(SelfTest.testExtension) test entries: \(test.count)")
-
-        heading("FileRouter state (\(paths.stateDirectory.path))")
+        print("   types managed: \((try? OwnershipStore(paths: paths).load().count) ?? 0)")
         let snaps = try SnapshotStore(paths: paths).list()
         print("   snapshots: \(snaps.count)\(snaps.contains(SnapshotStore.initialID) ? " (initial kept)" : "")")
-        let records = try JournalStore(paths: paths).load()
-        print("   journal: \(records.count) applies, \(records.filter { $0.undoneAt == nil }.count) not undone")
+        let journal = JournalStore(paths: paths)
+        let records = try journal.load()
+        print("   undo history: \(records.count) records, \(records.filter { !$0.isUndone }.count) not undone")
+        let damaged = try journal.damagedCount()
+        if damaged > 0 { warn("\(damaged) damaged record(s) in the undo history are skipped") }
+        if let pending = records.last(where: \.needsRecovery) {
+            warn("the change from \(pending.date) didn't finish. Run `filerouter finish` or `filerouter undo`.")
+        }
     }
 
     static func list(filter: String?) throws {
@@ -63,7 +64,7 @@ enum ReadCommands {
 
     static func snapshot(note: String?) throws {
         let entries = try HandlerStore().readFromDisk()
-        let s = try SnapshotStore().save(entries, note: note ?? "manual")
+        let s = try SnapshotStore().save(entries, note: note ?? "manual", createInitial: false)
         print("saved snapshot \(s.id) (\(s.entries.count) entries, read back ok)")
     }
 

@@ -11,6 +11,10 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     /// Idle time before quitting. Quitting at once loses files opened right after (-600).
     static let idleExit: Duration = .milliseconds(800)
 
+    /// Longest the helper waits to read a file's first bytes (a slow network disk) before giving
+    /// the file to the editor anyway, which shows its own error if it really can't be read.
+    static let readTimeout: Duration = .seconds(3)
+
     private let log = Logger(subsystem: Identity.helperBundleID, category: "route")
     private var pending = 0
     private var batchCount = 0
@@ -37,26 +41,30 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         batchCount += 1
         let batch = batchCount
 
-        let router = Router(config: loadConfig(), helperBundleID: Identity.helperBundleID)
+        let config = loadConfig()
+        let router = Router(
+            config: config ?? RouterConfig(), helperBundleID: Identity.helperBundleID,
+            systemTextEditor: Self.systemTextEditor())
         let installed: (String) -> Bool = { LaunchServicesControl.appURL(bundleID: $0) != nil }
 
-        var byApp: [String: [URL]] = [:]
-        var reveal: [URL] = []
-        for url in urls {
-            guard url.isFileURL else {
-                log.info("batch \(batch): ignored non-file URL (scheme \(url.scheme ?? "-", privacy: .public))")
-                continue
-            }
-            let kind = FileHead.kind(of: url)
-            let decision = router.decide(kind, isInstalled: installed)
-            log.info("batch \(batch): \(url.lastPathComponent, privacy: .private) kind=\(kind.rawValue, privacy: .public) -> \(decision.description, privacy: .public)")
-            switch decision {
-            case .open(let bundleID, _): byApp[bundleID, default: []].append(url)
-            case .reveal: reveal.append(url)
-            }
-        }
-
         Task {
+            var byApp: [String: [URL]] = [:]
+            var reveal: [URL] = []
+            for url in urls {
+                guard url.isFileURL else {
+                    log.info("batch \(batch): ignored non-file URL (scheme \(url.scheme ?? "-", privacy: .public))")
+                    continue
+                }
+                // Read off the main thread, with a time limit, so a slow disk can't freeze the helper.
+                let kind = await Self.kind(of: url)
+                // A broken settings file must not lose or misroute files: show them in Finder.
+                let decision = config == nil ? .reveal(reason: .brokenConfig) : router.decide(kind, isInstalled: installed)
+                log.info("batch \(batch): \(url.lastPathComponent, privacy: .private) kind=\(kind.rawValue, privacy: .public) -> \(decision.description, privacy: .public)")
+                switch decision {
+                case .open(let bundleID, _): byApp[bundleID, default: []].append(url)
+                case .reveal: reveal.append(url)
+                }
+            }
             for (bundleID, files) in byApp {
                 if await !open(files, with: bundleID) { reveal += files }
             }
@@ -78,7 +86,8 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
             _ = try await NSWorkspace.shared.open(files, withApplicationAt: appURL, configuration: .init())
             return true
         } catch {
-            log.error("open with \(bundleID, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            // The error text can contain a file name, so it's private.
+            log.error("open with \(bundleID, privacy: .public) failed: \(error.localizedDescription, privacy: .private)")
             return false
         }
     }
@@ -93,13 +102,36 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// A broken config must not lose files: everything is revealed in Finder instead.
-    private func loadConfig() -> RouterConfig {
+    /// nil when the settings file can't be read or has a mistake: files are then shown in Finder.
+    private func loadConfig() -> RouterConfig? {
         do {
             return try ConfigStore().load()
         } catch {
-            log.error("config unreadable, revealing files instead: \(error.localizedDescription, privacy: .public)")
-            return RouterConfig(editor: Identity.helperBundleID, binaryAction: .reveal)  // loop guard -> reveal
+            log.error("config unreadable, revealing files instead: \(String(describing: error), privacy: .private)")
+            return nil
         }
+    }
+
+    /// Text or binary, read in the background. Gives up after `readTimeout`.
+    static func kind(of url: URL) async -> ContentKind {
+        await withTaskGroup(of: ContentKind?.self) { group in
+            group.addTask { await Task.detached { FileHead.kind(of: url) }.value }
+            group.addTask {
+                try? await Task.sleep(for: readTimeout)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? .unreadable
+        }
+    }
+
+    /// The app macOS opens plain text with, never the helper itself. TextEdit if there is none.
+    static func systemTextEditor() -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(toOpen: .plainText),
+            let id = Bundle(url: url)?.bundleIdentifier,
+            id.caseInsensitiveCompare(Identity.helperBundleID) != .orderedSame
+        else { return RouterConfig.fallbackEditor }
+        return id
     }
 }

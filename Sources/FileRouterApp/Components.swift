@@ -46,22 +46,23 @@ struct IconTile: View {
     }
 }
 
-/// App icon and name; "macOS Default" with a gear when nil.
+/// App icon and name; "macOS Default" with a gear when nil. Shared by every app label.
 struct AppBadge: View {
     @Environment(AppModel.self) private var model
     let bundleID: String?
     var placeholder = "macOS Default"
+    var iconSize: CGFloat = 18
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: iconSize > 15 ? 6 : 4) {
             if let bundleID, let app = model.app(for: bundleID) {
-                Image(nsImage: model.icons.app(app)).resizable().frame(width: 18, height: 18)
+                Image(nsImage: model.icons.app(app)).resizable().frame(width: iconSize, height: iconSize)
                 Text(app.name)
             } else if let bundleID {
                 Image(systemName: "questionmark.app.dashed").foregroundStyle(.secondary)
                 Text(bundleID)
             } else {
-                Image(systemName: "gearshape").foregroundStyle(.secondary)
+                Image(systemName: placeholder == "No App" ? "circle.slash" : "gearshape").foregroundStyle(.secondary)
                 Text(placeholder).foregroundStyle(.secondary)
             }
         }
@@ -74,8 +75,10 @@ struct AppPicker: View {
     @Environment(AppModel.self) private var model
     let selection: Binding<AppChoice>
     let options: [AppRef]
-    /// Shown as the first item for single formats ("Same as Group (Zed)").
+    /// Shown as the first item for single formats ("Same as Category (Zed)").
     var inheritLabel: String?
+    /// Spoken by VoiceOver, for example "App for Source Code".
+    var accessibilityName: String = "App"
 
     var body: some View {
         Picker(selection: selection) {
@@ -97,9 +100,10 @@ struct AppPicker: View {
             Divider()
             Text("Other…").tag(AppChoice.other)
         } label: {
-            EmptyView()
+            Text(accessibilityName)
         }
         .labelsHidden()
+        .accessibilityLabel(accessibilityName)
         .pickerStyle(.menu)
         .fixedSize()
     }
@@ -113,16 +117,7 @@ struct UsageBadge: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            if let id = usage.bundleID, let app = model.app(for: id) {
-                Image(nsImage: model.icons.app(app)).resizable().frame(width: 14, height: 14)
-                Text(app.name)
-            } else if let id = usage.bundleID {
-                Image(systemName: "questionmark.app.dashed")
-                Text(id)
-            } else {
-                Image(systemName: "circle.slash")
-                Text("No App")
-            }
+            AppBadge(bundleID: usage.bundleID, placeholder: "No App", iconSize: 14)
             if total > 1 {
                 Text("\(usage.count)")
                     .monospacedDigit()

@@ -40,17 +40,21 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 
 | # | Question | Recommendation |
 |---|---|---|
-| D1 | When a type becomes "Not Set", should it return to the first state FileRouter ever saw, or to the state just before FileRouter took that type over? (H1) | Just before FileRouter took it over. |
-| D2 | How should the window show extensions that macOS treats as one type, such as `.md` and `.markdown`? (H6) | Keep one row each, link them, and change them together. |
-| D3 | Should `selftest` stay in the released command-line tool? (L4) | Remove it. Its milestone is finished. |
-| D4 | Should the default editor stay Zed for everyone? (L4) | Use TextEdit unless the user chooses. |
-| D5 | Which script types may be set? `.sh`, `.zsh` and `.py` are in Source Code today. (C7) | Keep them on an explicit allowlist. |
+| ✅ D1 | When a type becomes "Not Set", should it return to the first state FileRouter ever saw, or to the state just before FileRouter took that type over? (H1) | Just before FileRouter took it over. |
+| ✅ D2 | How should the window show extensions that macOS treats as one type, such as `.md` and `.markdown`? (H6) | Keep one row each, link them, and change them together. |
+| ✅ D3 | Should `selftest` stay in the released command-line tool? (L4) | Remove it. Its milestone is finished. |
+| ✅ D4 | Should the default editor stay Zed for everyone? (L4) | Use TextEdit unless the user chooses. |
+| ✅ D5 | Which script types may be set? `.sh`, `.zsh` and `.py` are in Source Code today. (C7) | Keep them on an explicit allowlist. |
+
+**Owner's answers (29 Dec 2026):** D1 just before FileRouter took it over. D2 one row each, linked, changed together. D3 removed. D4 no default editor: macOS's own text editor is used unless you choose one. D5 loosened: any script type may be added; files that run something directly (`.command`, `.tool`, AppleScript, `.jar`, binary programs) stay blocked.
+
+**Status:** every finding below is fixed (✅). Done on 29 Dec 2026 in this order: phase 1 (C8), 2 (C7, C4, C5, M1, M3), 3 (C1, C2, C3, H2–H5, M4–M6), 4 (C6, H1, M2), 5 (H6, H7, M7–M12), 6 (H8, H9, M13–M17), 7 (M18–M23), 8 (L1–L6). 99 tests pass. No file-type settings on the owner's Mac were changed.
 
 ---
 
 # Critical
 
-## C1. An apply that fails or is interrupted can't be undone or finished
+## ✅ C1. An apply that fails or is interrupted can't be undone or finished
 
 - **Where:** Plat/`Engine.swift:144-162`, App/`FileRouterApp.swift:5-7`, `scripts/install.sh:14`
 - **Type:** bug. **Evidence:** Reproduced.
@@ -68,7 +72,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
   5. Return `.terminateLater` or `.terminateCancel` from `applicationShouldTerminate` while busy, and make `install.sh` respect the write lock.
 - **Test:** make each step fail in turn. Every time, undo must still work and a retry must restart `lsd`.
 
-## C2. A failed undo is marked as done, so the next Undo reverses an older apply
+## ✅ C2. A failed undo is marked as done, so the next Undo reverses an older apply
 
 - **Where:** Plat/`Engine.swift:224-233`, Plat/`ConfigStore.swift:35-41`, App/`AppModel.swift:642-660`
 - **Type:** bug. **Evidence:** Reproduced.
@@ -77,7 +81,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Fix:** mark the record undone last. Create the folder in `restore`. Let a retry finish the same record, including the restart, even if no entries are left to change. Reload the config after failure as well as success.
 - **Test:** a failed undo followed by a second undo must act on the same record.
 
-## C3. Changes to choices alone get no undo record, so Undo reverses the wrong apply
+## ✅ C3. Changes to choices alone get no undo record, so Undo reverses the wrong apply
 
 - **Where:** Plat/`Engine.swift:149`, App/`Sheets.swift:127`
 - **Type:** bug. **Evidence:** Reproduced.
@@ -91,7 +95,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Fix:** add a record whenever the config bytes change. List the choices that will be restored in the undo sheet.
 - **Test:** apply types, apply only a new editor, then undo. Only the editor should go back.
 
-## C4. A config file with a mistake in it is treated as empty and then overwritten
+## ✅ C4. A config file with a mistake in it is treated as empty and then overwritten
 
 - **Where:** App/`AppModel.swift:499-508`, Plat/`ConfigStore.swift:20-32`
 - **Type:** bug. **Evidence:** Reproduced.
@@ -100,7 +104,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Fix:** give the model three states: missing, valid and unreadable. When it is unreadable, block plan and apply, and offer **Show File**, **Try Again** and **Start Over** (which makes a backup first). `ConfigStore.save` must refuse to replace a file it can't parse.
 - **Test:** invalid JSON and unknown values must produce no plan and leave the file unchanged.
 
-## C5. A config file that can't be read is treated as missing, and Undo can delete it
+## ✅ C5. A config file that can't be read is treated as missing, and Undo can delete it
 
 - **Where:** Plat/`ConfigStore.swift:10-17`, Plat/`Engine.swift:148,229`
 - **Type:** bug. **Evidence:** Reproduced with permissions removed.
@@ -109,7 +113,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Fix:** return nil only when the file really doesn't exist. Throw for every other error, and treat a link with no target as an error.
 - **Test:** no permission, a broken link, and a folder at that path must all throw.
 
-## C6. Setting a type to "Not Set" can overwrite another app's change
+## ✅ C6. Setting a type to "Not Set" can overwrite another app's change
 
 - **Where:** Core/`Desired.swift:56-58`
 - **Type:** bug. **Evidence:** Reproduced.
@@ -118,7 +122,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Fix:** release a type only if its current entry matches what FileRouter last wrote. Otherwise leave it, stop managing it, and say so in the review and the result.
 - **Test:** apply, change the entry from outside, set Not Set, apply. The outside change must survive.
 
-## C7. Web pages, installers and other forbidden types can be set
+## ✅ C7. Web pages, installers and other forbidden types can be set
 
 - **Where:** Core/`Catalog.swift:142-153,166-177`, Plat/`TypeResolver.swift:26-30`, Core/`Desired.swift:38-40`
 - **Type:** bug that breaks a safety rule. **Evidence:** Reproduced (planned changes only).
@@ -136,7 +140,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
   6. Repeat the check just before writing, as a last guard.
 - **Test:** every example above must give no change, through the sheet and through a hand-edited config.
 
-## C8. A test using a temporary folder would overwrite the real macOS settings
+## ✅ C8. A test using a temporary folder would overwrite the real macOS settings
 
 - **Where:** Plat/`HandlerStore.swift:36-51`
 - **Type:** bug that nothing triggers today. **Evidence:** Code.
@@ -149,7 +153,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 
 # High
 
-## H1. "Not Set" goes back to the oldest known state, not the latest one
+## ✅ H1. "Not Set" goes back to the oldest known state, not the latest one
 
 - **Where:** Core/`Desired.swift:57`, Plat/`Engine.swift:115`, Plat/`SnapshotStore.swift:41-43`
 - **Type:** design problem; owner decision D1. **Evidence:** Reproduced.
@@ -157,7 +161,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Likelihood:** medium, and it grows with time.
 - **Fix:** for each managed type, store the entry from just before FileRouter took it, plus the last value FileRouter wrote. C6 needs the second value. Fill this in for existing users from the `before` values in the undo records.
 
-## H2. Undo from the command line doesn't restore the config
+## ✅ H2. Undo from the command line doesn't restore the config
 
 - **Where:** Plat/`Engine.swift:148`, CLI/`ApplyCommands.swift:45-51`
 - **Type:** bug. **Evidence:** Reproduced.
@@ -165,7 +169,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Likelihood:** high for command-line users.
 - **Fix:** keep a copy of the last *applied* config in the state folder and use it as the "before" version.
 
-## H3. Undo discards config edits made after the apply
+## ✅ H3. Undo discards config edits made after the apply
 
 - **Where:** Plat/`Engine.swift:229`, Plat/`ConfigStore.swift:35-41`
 - **Type:** bug (data loss). **Evidence:** Reproduced.
@@ -173,7 +177,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Likelihood:** low to medium.
 - **Fix:** store the config as it was right after the apply. If the file differs at undo time, ask, or save a backup and say where it is.
 
-## H4. A write that doesn't land correctly is ignored
+## ✅ H4. A write that doesn't land correctly is ignored
 
 - **Where:** Plat/`Engine.swift:146,226`, Plat/`Committer.swift:21-28`, App/`Sheets.swift:373-379`
 - **Type:** bug. **Evidence:** Code.
@@ -183,7 +187,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Likelihood:** low.
 - **Fix:** treat a mismatch as a failure with its own recovery steps. Check the result of an undo in the same way as an apply. The small race between the last read and the write (`AUDIT.md` §1) can't be fully closed, so say that in the docs.
 
-## H5. What you approve may not be what runs
+## ✅ H5. What you approve may not be what runs
 
 - **Where:** Plat/`Engine.swift:127-136,215-223`, App/`AppModel.swift:499-550`, App/`MainView.swift:361-367`
 - **Type:** bug. **Evidence:** Code.
@@ -191,7 +195,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Likelihood:** medium when using both the window and dotfiles or the command line.
 - **Fix:** pass the approved changes, or the undo record's ID, together with a fingerprint of the config. If anything differs, show the review again. Reload the config on Refresh and when the window becomes active, and ask if there are unapplied edits.
 
-## H6. Extensions that share a macOS type affect each other without warning
+## ✅ H6. Extensions that share a macOS type affect each other without warning
 
 - **Where:** Core/`Desired.swift:21-41`, App/`AppModel.swift:125-138,323-343`, App/`MainView.swift:279-311`
 - **Type:** bug and missing explanation; owner decision D2. **Evidence:** Reproduced (planning), Code (window).
@@ -204,7 +208,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Likelihood:** high. Markdown, JPEG and YAML are common.
 - **Fix:** work out status per type, in Core, from the same function the plan uses. Show "Shares its type with .markdown". Change linked extensions together, reject conflicting choices, and warn in Add Extension when a new extension shares a type with another category.
 
-## H7. A new editor for files without an extension looks already applied
+## ✅ H7. A new editor for files without an extension looks already applied
 
 - **Where:** App/`AppModel.swift:331-341`, App/`MainView.swift:503-509`, App/`Sheets.swift:65-67`
 - **Type:** bug. **Evidence:** Code.
@@ -212,7 +216,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Likelihood:** high. It happens every time this editor is changed.
 - **Fix:** compare the chosen editor with the saved one, show it as pending, and list it in the review as a real change.
 
-## H8. Menu commands still work during an apply or undo
+## ✅ H8. Menu commands still work during an apply or undo
 
 - **Where:** App/`FileRouterApp.swift:24-49`, App/`AppModel.swift:116,465-469,585-588,629-640`
 - **Type:** bug. **Evidence:** Code. **Needs a Mac test:** SwiftUI may disable some of these while a sheet is open.
@@ -220,7 +224,7 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 - **Likelihood:** medium.
 - **Fix:** add one `isBusy` value to the model. Disable these commands with it, and check it inside each function too.
 
-## H9. "Ask macOS…" skips every safety step
+## ✅ H9. "Ask macOS…" skips every safety step
 
 - **Where:** App/`AppModel.swift:611-627`, App/`Sheets.swift:221,254-268`
 - **Type:** bug. **Evidence:** Code.
@@ -239,31 +243,31 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 
 ## Safety and stored data
 
-**M1. A LaunchServices file that can't be reached counts as empty.** Plat/`HandlerStore.swift:25-33`. *Reproduced.* `fileExists` returns false when the parent folder can't be opened. The next write would then drop every other app's entry. Very unlikely, severe effect. **Fix:** treat only "no such file" as empty, and refuse to write if the file looks empty but `readFromCache` returns entries.
+✅ **M1. A LaunchServices file that can't be reached counts as empty.** Plat/`HandlerStore.swift:25-33`. *Reproduced.* `fileExists` returns false when the parent folder can't be opened. The next write would then drop every other app's entry. Very unlikely, severe effect. **Fix:** treat only "no such file" as empty, and refuse to write if the file looks empty but `readFromCache` returns entries.
 
-**M2. A damaged or missing `initial` snapshot is ignored.** Plat/`Engine.swift:115`, Plat/`SnapshotStore.swift:41-43,91-94`. *Reproduced.* `try? … ?? current` makes "Not Set" do nothing while the type stops being managed. A bad `initial` file also stays in place if its read-back check fails. **Fix:** if there are types to release, show an error; delete a new `initial` that fails its check.
+✅ **M2. A damaged or missing `initial` snapshot is ignored.** Plat/`Engine.swift:115`, Plat/`SnapshotStore.swift:41-43,91-94`. *Reproduced.* `try? … ?? current` makes "Not Set" do nothing while the type stops being managed. A bad `initial` file also stays in place if its read-back check fails. **Fix:** if there are types to release, show an error; delete a new `initial` that fails its check.
 
-**M3. Saving breaks a linked config file.** Plat/`ConfigStore.swift:31,37`. *Reproduced.* An atomic write replaces the link with a normal file, so the copy in the dotfiles folder stops updating. `README.md:39` recommends dotfiles. **Fix:** resolve the link and write to its target.
+✅ **M3. Saving breaks a linked config file.** Plat/`ConfigStore.swift:31,37`. *Reproduced.* An atomic write replaces the link with a normal file, so the copy in the dotfiles folder stops updating. `README.md:39` recommends dotfiles. **Fix:** resolve the link and write to its target.
 
-**M4. `filerouter restore` can lose changes made while it waits.** CLI/`WriteCommands.swift:7-32`. *Code.* It reads the current state, waits for your answer, then snapshots the *old* reading and writes. It holds the lock while waiting, adds no undo record, reports success when the read-back differs, and `restore initial` overwrites everything although `DESIGN.md` calls it conflict-safe. **Fix:** ask first, then lock, read again, snapshot and write; add a record; exit with an error on a mismatch.
+✅ **M4. `filerouter restore` can lose changes made while it waits.** CLI/`WriteCommands.swift:7-32`. *Code.* It reads the current state, waits for your answer, then snapshots the *old* reading and writes. It holds the lock while waiting, adds no undo record, reports success when the read-back differs, and `restore initial` overwrites everything although `DESIGN.md` calls it conflict-safe. **Fix:** ask first, then lock, read again, snapshot and write; add a record; exit with an error on a mismatch.
 
-**M5. The undo history grows forever, and one bad record blocks everything.** Plat/`JournalStore.swift:9-26`. *Reproduced.* The whole file is rewritten on each apply. After 25 applies, 5 records pointed to deleted snapshots. One record that doesn't decode stops plan, apply and undo with a raw error. **Fix:** keep a limited history, decode records one at a time, and show a clear message with a way to recover.
+✅ **M5. The undo history grows forever, and one bad record blocks everything.** Plat/`JournalStore.swift:9-26`. *Reproduced.* The whole file is rewritten on each apply. After 25 applies, 5 records pointed to deleted snapshots. One record that doesn't decode stops plan, apply and undo with a raw error. **Fix:** keep a limited history, decode records one at a time, and show a clear message with a way to recover.
 
-**M6. Snapshots are used up by applies that change nothing.** Plat/`Engine.swift:135`. *Code.* The snapshot is taken before planning, so useful older ones are pushed out of the 20 kept. It is also taken before the 12-second helper wait. **Fix:** plan first, register the helper, then read, snapshot and write. Move `restore` and `selftest` writes behind `Engine`, then make `HandlerStore.write` internal, so nothing can write without a snapshot.
+✅ **M6. Snapshots are used up by applies that change nothing.** Plat/`Engine.swift:135`. *Code.* The snapshot is taken before planning, so useful older ones are pushed out of the 20 kept. It is also taken before the 12-second helper wait. **Fix:** plan first, register the helper, then read, snapshot and write. Move `restore` and `selftest` writes behind `Engine`, then make `HandlerStore.write` internal, so nothing can write without a snapshot.
 
 ## Status and review
 
-**M7. A new extension in an applied category looks taken over.** App/`AppModel.swift:335-343,449-454`. *Code.* It should show as waiting to be applied. **Fix:** compare it with the extensions that were actually applied.
+✅ **M7. A new extension in an applied category looks taken over.** App/`AppModel.swift:335-343,449-454`. *Code.* It should show as waiting to be applied. **Fix:** compare it with the extensions that were actually applied.
 
-**M8. "Not Set" shows no waiting mark.** App/`AppModel.swift:339,355-369`. *Code.* A type about to be released looks the same as one never set. **Fix:** add a "will be released" status.
+✅ **M8. "Not Set" shows no waiting mark.** App/`AppModel.swift:339,355-369`. *Code.* A type about to be released looks the same as one never set. **Fix:** add a "will be released" status.
 
-**M9. False warnings appear just after an apply or undo.** App/`AppModel.swift:601-606,653-658`. *Code.* The saved choices update before the new status arrives. After a failed apply, the saved choices may also not match the disk, so Discard can plan to reverse things. **Fix:** update both together, and reload the config after a failure.
+✅ **M9. False warnings appear just after an apply or undo.** App/`AppModel.swift:601-606,653-658`. *Code.* The saved choices update before the new status arrives. After a failed apply, the saved choices may also not match the disk, so Discard can plan to reverse things. **Fix:** update both together, and reload the config after a failure.
 
-**M10. An app that was uninstalled causes a permanent warning.** App/`AppModel.swift:249-256`, App/`MainView.swift:303-308`. *Code / Reviewer.* Fix… writes the same missing app again. The plan never checks that the app exists or that category names are valid. **Fix:** show "App not installed", ask for another app, and report unknown categories.
+✅ **M10. An app that was uninstalled causes a permanent warning.** App/`AppModel.swift:249-256`, App/`MainView.swift:303-308`. *Code / Reviewer.* Fix… writes the same missing app again. The plan never checks that the app exists or that category names are valid. **Fix:** show "App not installed", ask for another app, and report unknown categories.
 
-**M11. Released types show the wrong details in the review.** App/`AppModel.swift:563-581`, CLI/`ApplyCommands.swift:22-32`. *Reproduced (extension choice), Code (labels).* The window tests a release with macOS's preferred extension, which is `.cp` for C++, so it can show "No App". A release can be labelled "lock in", line 567 compares names without ignoring case, and the command line always says "macOS default" even when a specific app returns. **Fix:** build one description in Core and use it in both places.
+✅ **M11. Released types show the wrong details in the review.** App/`AppModel.swift:563-581`, CLI/`ApplyCommands.swift:22-32`. *Reproduced (extension choice), Code (labels).* The window tests a release with macOS's preferred extension, which is `.cp` for C++, so it can show "No App". A release can be labelled "lock in", line 567 compares names without ignoring case, and the command line always says "macOS default" even when a specific app returns. **Fix:** build one description in Core and use it in both places.
 
-**M12. Several messages are wrong.** *Code.*
+✅ **M12. Several messages are wrong.** *Code.*
 
 | Where | Says | Actually |
 |---|---|---|
@@ -278,15 +282,15 @@ Path prefixes: **Core** = `Sources/FileRouterCore/`, **Plat** = `Sources/FileRou
 
 ## Window behaviour
 
-**M13. Refreshes can finish out of order.** App/`AppModel.swift:519-550`. *Code.* An older refresh can replace newer results, and Refresh in the menu is never disabled. The helper retry also holds back *all* results for up to 4 seconds. **Fix:** cancel the previous refresh, show results at once, and recheck only files without an extension in a separate task. This also answers the retry question in `AUDIT.md` §4.
+✅ **M13. Refreshes can finish out of order.** App/`AppModel.swift:519-550`. *Code.* An older refresh can replace newer results, and Refresh in the menu is never disabled. The helper retry also holds back *all* results for up to 4 seconds. **Fix:** cancel the previous refresh, show results at once, and recheck only files without an extension in a separate task. This also answers the retry question in `AUDIT.md` §4.
 
-**M14. Each click does slow work on the main thread.** App/`AppModel.swift:510-517,552-561,629-640,685-689,748-785`. *Measured in the test copy.* Each change makes a new plan from disk: 30 ms with this Mac's 5 undo records and 101 ms with 100. That is a visible stutter as the history grows. Icon drawing, undo loading and a half-second pause in Refresh Finder Icons also run there. **Fix:** keep the undo and settings data in memory, and move file work off the main thread.
+✅ **M14. Each click does slow work on the main thread.** App/`AppModel.swift:510-517,552-561,629-640,685-689,748-785`. *Measured in the test copy.* Each change makes a new plan from disk: 30 ms with this Mac's 5 undo records and 101 ms with 100. That is a visible stutter as the history grows. Icon drawing, undo loading and a half-second pause in Refresh Finder Icons also run there. **Fix:** keep the undo and settings data in memory, and move file work off the main thread.
 
-**M15. Unapplied choices are lost without warning.** App/`AppModel.swift:506,653`, App/`FileRouterApp.swift:6`. *Code.* Undo and closing the window both discard them. **Fix:** ask first.
+✅ **M15. Unapplied choices are lost without warning.** App/`AppModel.swift:506,653`, App/`FileRouterApp.swift:6`. *Code.* Undo and closing the window both discard them. **Fix:** ask first.
 
-**M16. Alerts may not appear while a sheet is open.** App/`MainView.swift:55-68`. *Needs a Mac test.* Errors from Ask macOS… and Refresh Finder Icons could be missed. **Fix:** show errors inside the open sheet.
+✅ **M16. Alerts may not appear while a sheet is open.** App/`MainView.swift:55-68`. *Needs a Mac test.* Errors from Ask macOS… and Refresh Finder Icons could be missed. **Fix:** show errors inside the open sheet.
 
-**M17. VoiceOver labels are missing.** *Code. What VoiceOver actually says needs a Mac test.*
+✅ **M17. VoiceOver labels are missing.** *Code. What VoiceOver actually says needs a Mac test.*
 - App/`Components.swift:81-102`: the app menu has an empty label.
 - App/`MainView.swift:418-425`: the remove button is an icon only.
 - App/`MainView.swift:117-134`: the warning count, waiting dot and lock have no spoken label.
@@ -295,15 +299,15 @@ Sheets also need at least 860×620, while the window can be 820×560. **Fix:** a
 
 ## Helper
 
-**M18. Helper registration isn't checked.** Plat/`Engine.swift:170-179`, `:139`. *Code.* The result of `LSRegisterURL` is ignored, and nothing checks again after the 12-second wait. The helper is also required when only unrelated types change, so a missing helper blocks everything. Running the app from `build/` or a temporary macOS location may register a path that later disappears (*needs a Mac test*). **Fix:** check the result and the registered path, require the helper only when `public.data` changes, and ask the user to move the app to Applications.
+✅ **M18. Helper registration isn't checked.** Plat/`Engine.swift:170-179`, `:139`. *Code.* The result of `LSRegisterURL` is ignored, and nothing checks again after the 12-second wait. The helper is also required when only unrelated types change, so a missing helper blocks everything. Running the app from `build/` or a temporary macOS location may register a path that later disappears (*needs a Mac test*). **Fix:** check the result and the registered path, require the helper only when `public.data` changes, and ask the user to move the app to Applications.
 
-**M19. The helper can freeze or reveal details in the log.** Helper/`HelperApp.swift:50,81,96-104`, Plat/`ConfigStore.swift:46-59`. *Code for the log and the main-thread read; the freeze needs a Mac test.* It reads files on the main thread, so a pipe or an unresponsive network disk can block it. `error.localizedDescription` is logged publicly (lines 81 and 101) and may contain a file name. A broken config is handled by pretending the helper is the editor, so the loop guard shows the file; that is hard to follow and can log a misleading second reason. **Fix:** read only regular files, off the main thread and with a time limit; log errors as private; add a separate "broken config" reason.
+✅ **M19. The helper can freeze or reveal details in the log.** Helper/`HelperApp.swift:50,81,96-104`, Plat/`ConfigStore.swift:46-59`. *Code for the log and the main-thread read; the freeze needs a Mac test.* It reads files on the main thread, so a pipe or an unresponsive network disk can block it. `error.localizedDescription` is logged publicly (lines 81 and 101) and may contain a file name. A broken config is handled by pretending the helper is the editor, so the loop guard shows the file; that is hard to follow and can log a misleading second reason. **Fix:** read only regular files, off the main thread and with a time limit; log errors as private; add a separate "broken config" reason.
 
-**M20. A stuck child process blocks forever.** Plat/`Probes.swift:27-46`. *Code.* There is no time limit, and the exit status is ignored. **Fix:** add a time limit and report failure separately from "no app".
+✅ **M20. A stuck child process blocks forever.** Plat/`Probes.swift:27-46`. *Code.* There is no time limit, and the exit status is ignored. **Fix:** add a time limit and report failure separately from "no app".
 
 ## Command line and scripts
 
-**M21. The command line accepts mistakes and hides failures.** *Code.*
+✅ **M21. The command line accepts mistakes and hides failures.** *Code.*
 - CLI/`Support.swift:14-18`: unknown options are ignored, so `apply --yes --dry-run` really applies. `snapshot --help` creates a snapshot.
 - CLI/`ApplyCommands.swift:53-60`: `apply` reports success (exit code 0) when some changes failed.
 - CLI/`ApplyCommands.swift:48`: `apply` stops early when only the managed set changed.
@@ -311,7 +315,7 @@ Sheets also need at least 860×620, while the window can be 820×560. **Fix:** a
 
 **Fix:** reject unknown options, add `--help` to every command, and use non-zero exit codes for failures.
 
-**M22. Install and build scripts can leave no working app.** *Code.*
+✅ **M22. Install and build scripts can leave no working app.** *Code.*
 - `scripts/install.sh:24-25` deletes the installed app before copying the new one.
 - `scripts/install.sh:33-34` waits 2 seconds after registering. `MACOS-NOTES.md` says 12 before an `lsd` restart, and the app then skips its own wait because the helper looks registered.
 - `scripts/bundle.sh:32` deletes the last good build first.
@@ -319,13 +323,13 @@ Sheets also need at least 860×620, while the window can be 820×560. **Fix:** a
 
 **Fix:** build and copy to a temporary name, then swap. Wait the full time. Run the tests before deploying.
 
-**M23. A test script deletes any folder you name.** `scripts/make-test-files.sh:4-5`. *Code.* It runs `rm -rf` on its argument. **Fix:** refuse existing folders unless the script created them.
+✅ **M23. A test script deletes any folder you name.** `scripts/make-test-files.sh:4-5`. *Code.* It runs `rm -rf` on its argument. **Fix:** refuse existing folders unless the script created them.
 
 ---
 
 # Low / style
 
-## L1. Small bugs
+## ✅ L1. Small bugs
 
 - **Text detection** (Core/`Sniffer.swift`), *Reproduced*:
   - 11.3% of random 32-byte files count as text.
@@ -345,7 +349,7 @@ Sheets also need at least 860×620, while the window can be 820×560. **Fix:** a
 - **Choosing an app with no bundle ID** does nothing and gives no message (`AppModel.swift:487`).
 - **Refresh Finder Icons** ignores a failed `killall` (`AppModel.swift:679-686`).
 
-## L2. Wording
+## ✅ L2. Wording
 
 - "No app opens it yet" appears before the first load finishes.
 - The helper note promises registration even when the category is Not Set (`MainView.swift:539`).
@@ -355,7 +359,7 @@ Sheets also need at least 860×620, while the window can be 820×560. **Fix:** a
 - "Nothing else is affected" isn't quite true when Finder restarts (`AppModel.swift:671`).
 - Names vary: "Refresh File Icons" and "Refresh Finder Icons…", "Group" and "Category".
 
-## L3. Code that can be removed or merged
+## ✅ L3. Code that can be removed or merged
 
 Search for each name again before deleting it. *Reviewer; a search confirmed `nowLine`, `showsDriftBanner`, `extensionsLine`, `isExpanded` and `setExpanded` appear only where they are defined.*
 
@@ -365,21 +369,21 @@ Search for each name again before deleting it. *Reviewer; a search confirmed `no
 - **Has no effect:** the `actual` parameter of `Engine.plan` and `Engine.apply`; `isAlreadyEffective`, which always returns false; the parameters `restartLSD(settle:)`, `candidates(limit:)` and `FileHead.read(limit:)`.
 - **Written twice:** `Resolvers.child` and `resolveInChild`; `Probes.url` and `makeProbe` (CLI/`Support.swift:46-82`); change descriptions (M11); `AppBadge` and `UsageBadge`; the TextEdit ID (`AppDirectory.swift:44`).
 
-## L4. Structure
+## ✅ L4. Structure
 
 - `AppModel.swift` is 786 lines and handles loading, editing, status, apply, undo, Finder and icons. Move status logic to Core, and icons and Finder to their own files.
 - One developer's setup is in the product: `local.open-in-zed` (CLI/`ReadCommands.swift:41-43`, `SelfTest.swift:107-112`) and Zed as the default editor (Core/`Config.swift:14`). See D3 and D4.
 - The "original app" option for non-text files always means TextEdit. Rename it or make it real.
 - There are two compiler warnings about capturing `self` (`AppModel.swift:598,650`).
 
-## L5. Tests
+## ✅ L5. Tests
 
 - These don't fully test what their names say: `readOnlyGroupsAreNeverSet` (`DesiredTests.swift:57-62`), `applyThenInverseRestoresExactly` (`PlannerTests.swift:73-81`) and `configRoundTripsAllFields` (`DesiredTests.swift:113`).
 - `HelperLogicTests.swift:55` uses random data without a fixed seed, so a failure can't be repeated.
 - **Safe to add now, with a temporary folder:** `ConfigStore`, `SnapshotStore`, `JournalStore` and `WriteLock`; shared types; uppercase, empty and alias extensions.
 - **Only after C8:** anything that uses `Engine`, `Committer` or `HandlerStore.write`.
 
-## L6. Documentation
+## ✅ L6. Documentation
 
 - **README:**
   - It says 21 categories. The code has 20, with 191 extensions. `DESIGN.md:495` has the same mistake.

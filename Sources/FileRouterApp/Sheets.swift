@@ -15,10 +15,13 @@ struct ChangesSheet: View {
             case .undoReview(let preview): UndoReviewView(preview: preview)
             case .undone(let report): UndoneView(report: report)
             case .failed(let message): FailedView(message: message)
+            case .recovery(let record): RecoveryView(record: record)
+            case .asked(let results): AskedView(results: results)
             }
         }
-        .frame(minWidth: 860, idealWidth: 960, maxWidth: 1200)
-        .frame(minHeight: 620, idealHeight: 760, maxHeight: .infinity)
+        // Fits inside the smallest window (820 x 560) but grows to show long lists.
+        .frame(minWidth: 720, idealWidth: 960, maxWidth: 1200)
+        .frame(minHeight: 480, idealHeight: 760, maxHeight: .infinity)
         .interactiveDismissDisabled(isWorking)
     }
 
@@ -52,12 +55,17 @@ private struct ReviewView: View {
     var body: some View {
         let switching = model.switchingChanges
         let lockIns = model.lockInChanges
+        let releases = model.releaseChanges
         let count = model.changes.count
         let settings = model.settingChanges
         let subtitle: String = {
+            if let error = model.planError { return "FileRouter couldn't work out the changes: \(error)" }
             var parts: [String] = []
             if !switching.isEmpty {
                 parts.append("\(switching.count) file type\(switching.count == 1 ? "" : "s") will open in a different app.")
+            }
+            if !releases.isEmpty {
+                parts.append("\(releases.count) go\(releases.count == 1 ? "es" : "") back to how \(releases.count == 1 ? "it was" : "they were") before FileRouter.")
             }
             if !lockIns.isEmpty {
                 parts.append("\(lockIns.count) already open\(lockIns.count == 1 ? "s" : "") in the app you chose and will be locked in.")
@@ -70,11 +78,31 @@ private struct ReviewView: View {
             SheetHeader(
                 symbol: "list.bullet.rectangle.portrait", tint: .accentColor, title: "Review Changes",
                 subtitle: subtitle)
+            if let notice = model.reviewNotice {
+                NoteRow(symbol: "arrow.clockwise.circle.fill", tint: .orange, text: notice)
+            }
             Divider()
             List {
+                if !model.skippedReleases.isEmpty {
+                    Section("Left alone · another app changed these since") {
+                        ForEach(model.skippedReleases, id: \.self) { key in
+                            HStack(spacing: 10) {
+                                Image(systemName: "hand.raised.fill").foregroundStyle(.secondary).frame(width: 28)
+                                Text(TypeResolver.label(for: key)).font(.body.monospaced())
+                                Spacer()
+                                Text("FileRouter stops managing it and doesn't change it").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
                 if !switching.isEmpty {
                     Section("Will open in a different app") {
                         ForEach(switching) { row in ChangeRowView(row: row) }
+                    }
+                }
+                if !releases.isEmpty {
+                    Section("No longer managed · back to how they were before FileRouter") {
+                        ForEach(releases) { row in ChangeRowView(row: row) }
                     }
                 }
                 if !lockIns.isEmpty {
@@ -97,7 +125,7 @@ private struct ReviewView: View {
                         }
                     }
                 }
-                if count == 0 && settings.isEmpty {
+                if count == 0 && settings.isEmpty && model.planError == nil {
                     Text("Nothing to change.").foregroundStyle(.secondary)
                 }
             }
@@ -131,6 +159,7 @@ private struct ReviewView: View {
                 Button("Apply") { model.confirmApply() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
+                    .disabled(model.planError != nil || model.configProblem != nil)
             }
         }
     }
@@ -147,10 +176,7 @@ private struct ChangeRowView: View {
                 .frame(width: 28, height: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.label).font(.body.monospaced()).lineLimit(2)
-                if row.isRelease {
-                    Text("No longer managed. Goes back to how it was before FileRouter.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+
                 ForEach(row.warnings, id: \.self) { w in
                     Label(w, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -167,7 +193,7 @@ private struct ChangeRowView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Image(systemName: "arrow.right").foregroundStyle(.tertiary)
-                AppBadge(bundleID: row.to)
+                AppBadge(bundleID: row.to, placeholder: row.isRelease ? "macOS Decides" : "macOS Default")
                     .font(.callout.weight(.medium))
             }
         }
@@ -201,7 +227,7 @@ private struct WorkingView: View {
         VStack(spacing: 16) {
             ProgressView().controlSize(.large)
             Text(model.progress).font(.headline)
-            Text("This usually takes a few seconds. Please don't quit FileRouter.")
+            Text("This can take up to half a minute. Please don't quit FileRouter.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -218,14 +244,17 @@ private struct AppliedView: View {
 
     var body: some View {
         let failures = report.failures
-        let fixable = failures.filter { $0.key != Desired.noExtensionKey }
+        let fixable = failures.filter { Engine.canAskMacOS($0.key) && $0.expected != nil }
         VStack(spacing: 0) {
             if report.changes.isEmpty {
                 SheetHeader(symbol: "checkmark.circle.fill", tint: .green, title: "Settings Saved",
                     subtitle: "No file types needed to change.")
+            } else if !report.commitExact {
+                SheetHeader(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Applied, With a Problem",
+                    subtitle: "The settings file didn't read back exactly as written. Something else may have changed it at the same moment. Check the list below, and use Undo if anything looks wrong.")
             } else if failures.isEmpty {
                 SheetHeader(symbol: "checkmark.circle.fill", tint: .green, title: "Changes Applied",
-                    subtitle: "Every file type now opens with the app you chose.")
+                    subtitle: "Every change took effect.")
             } else {
                 SheetHeader(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Some Changes Didn't Take Effect",
                     subtitle: "\(failures.count) of \(report.verifications.count) still open in another app.")
@@ -236,6 +265,7 @@ private struct AppliedView: View {
                     HStack(spacing: 10) {
                         Image(systemName: v.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
                             .foregroundStyle(v.ok ? .green : .red)
+                            .accessibilityLabel(v.ok ? "Took effect" : "Didn't take effect")
                         Text(v.ext.isEmpty ? "Files without extension" : "." + v.ext).font(.body.monospaced())
                             .help(v.key.description)
                         Spacer()
@@ -253,7 +283,7 @@ private struct AppliedView: View {
             }
             if !fixable.isEmpty {
                 NoteRow(symbol: "questionmark.circle", tint: .accentColor,
-                    text: "macOS can set these itself, but it will ask you to confirm each one.")
+                    text: "macOS can set \(fixable.count == 1 ? "this one" : "these \(Set(fixable.map(\.key)).count) types") itself. It asks you to confirm each type.")
             }
             if !report.changes.isEmpty {
                 NoteRow(symbol: "photo.on.rectangle", tint: .secondary,
@@ -261,7 +291,7 @@ private struct AppliedView: View {
             }
             SheetButtons {
                 if !report.changes.isEmpty {
-                    Button("Refresh Finder Icons…") { model.refreshFinderIcons() }
+                    Button("Refresh File Icons…") { model.refreshFinderIcons() }
                 }
                 if !fixable.isEmpty {
                     Button("Ask macOS…") { model.askMacOS(fixable) }
@@ -281,7 +311,7 @@ private struct FailedView: View {
     var body: some View {
         VStack(spacing: 0) {
             SheetHeader(symbol: "xmark.octagon.fill", tint: .red, title: "Couldn't Finish",
-                subtitle: "Your previous settings are saved in a snapshot.")
+                subtitle: "If anything was written, FileRouter saved an undo record first. Use Undo in the toolbar, or open FileRouter again to finish.")
             Text(message)
                 .font(.callout.monospaced())
                 .textSelection(.enabled)
@@ -330,8 +360,21 @@ private struct UndoReviewView: View {
                         }
                     }
                 }
-                if plan.changes.isEmpty && plan.conflicts.isEmpty {
-                    Text("Nothing in your file types needs to change. Your settings file goes back to how it was.")
+                let choices = preview.configBefore.map { model.choiceChanges(from: preview.configNow ?? RouterConfig(), to: $0) } ?? []
+                if !choices.isEmpty {
+                    Section("Your choices go back") {
+                        ForEach(choices) { s in
+                            HStack(spacing: 10) {
+                                Image(systemName: s.symbol).foregroundStyle(.secondary).frame(width: 28)
+                                Text(s.title).font(.body.monospaced())
+                                Spacer()
+                                Text(s.detail).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                if plan.changes.isEmpty && plan.conflicts.isEmpty && choices.isEmpty {
+                    Text("Nothing in your file types or choices needs to change.")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -341,9 +384,13 @@ private struct UndoReviewView: View {
             SheetButtons {
                 Button("Cancel") { model.closeFlow() }
                     .keyboardShortcut(.cancelAction)
-                Button("Undo") { model.confirmUndo() }
+                // Only conflicts: nothing can be put back, so say what the button really does.
+                let nothingToRevert = plan.changes.isEmpty && !plan.conflicts.isEmpty
+                    && (preview.configBefore.map { model.choiceChanges(from: preview.configNow ?? RouterConfig(), to: $0) } ?? []).isEmpty
+                Button(nothingToRevert ? "Skip This Change" : "Undo") { model.confirmUndo(recordID: preview.record.id) }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
+                    .help(nothingToRevert ? "Other apps changed everything in it since, so nothing is put back. The next Undo then goes to the change before it." : "")
             }
         }
     }
@@ -372,13 +419,106 @@ private struct UndoneView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            let failed = report.failures.count
             SheetHeader(
-                symbol: "checkmark.circle.fill", tint: .green, title: "Undone",
-                subtitle: report.conflicts.isEmpty
-                    ? "Everything FileRouter changed is back to how it was."
-                    : "\(report.reverted.count) put back. \(report.conflicts.count) left as is because another app changed them.")
+                symbol: failed == 0 && report.commitExact ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                tint: failed == 0 && report.commitExact ? .green : .orange, title: "Undone",
+                subtitle: {
+                    var parts = [report.conflicts.isEmpty
+                        ? "The last apply is reversed."
+                        : "\(report.reverted.count) put back. \(report.conflicts.count) left as is because another app changed them."]
+                    if failed > 0 { parts.append("\(failed) still open in the app FileRouter had set. Try Refresh in a moment.") }
+                    if !report.commitExact { parts.append("The settings file didn't read back exactly as written.") }
+                    return parts.joined(separator: " ")
+                }())
+            if let backup = report.configBackup {
+                NoteRow(
+                    symbol: "doc.on.doc", tint: .accentColor,
+                    text: "You had edited your settings file after that apply. Your edited version was saved to \(backup.path).")
+            }
             SheetButtons {
                 Button("Done") { model.closeFlow() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+}
+
+// MARK: Ask macOS results
+
+private struct AskedView: View {
+    @Environment(AppModel.self) private var model
+    let results: [Engine.AskResult]
+
+    var body: some View {
+        let failed = results.filter { !$0.ok }
+        VStack(spacing: 0) {
+            SheetHeader(
+                symbol: failed.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                tint: failed.isEmpty ? .green : .orange, title: "macOS Answered",
+                subtitle: failed.isEmpty
+                    ? "macOS set every type you confirmed. You can undo this from the toolbar."
+                    : "\(failed.count) of \(results.count) weren't changed, for example because you chose Keep.")
+            List(results) { r in
+                HStack(spacing: 10) {
+                    Image(systemName: r.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(r.ok ? .green : .red)
+                        .accessibilityLabel(r.ok ? "Changed" : "Not changed")
+                    Text(TypeResolver.label(for: r.key)).font(.body.monospaced())
+                    Spacer()
+                    if let error = r.error {
+                        Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    } else {
+                        AppBadge(bundleID: r.now, placeholder: "No App")
+                    }
+                }
+            }
+            .listStyle(.inset)
+            .frame(minHeight: 200, maxHeight: .infinity)
+            .layoutPriority(1)
+            SheetButtons {
+                Button("Done") { model.closeFlow() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+}
+
+// MARK: Recovery
+
+private struct RecoveryView: View {
+    @Environment(AppModel.self) private var model
+    let record: JournalRecord
+
+    var body: some View {
+        let isUndo = record.undoStartedAt != nil
+        VStack(spacing: 0) {
+            SheetHeader(
+                symbol: "exclamationmark.arrow.triangle.2.circlepath", tint: .orange,
+                title: isUndo ? "An Undo Didn't Finish" : "The Last Change Didn't Finish",
+                subtitle: "FileRouter stopped partway through on \(record.date.formatted(date: .abbreviated, time: .shortened)), for example because it quit or macOS couldn't restart LaunchServices. Your previous settings are safe.")
+            List {
+                ForEach(record.changes, id: \.key) { c in
+                    UndoRow(key: c.key, from: c.before.first?.roleAll, to: c.after.first?.roleAll)
+                }
+            }
+            .listStyle(.inset)
+            .frame(minHeight: 300, maxHeight: .infinity)
+            .layoutPriority(1)
+            NoteRow(
+                symbol: "info.circle", tint: .secondary,
+                text: isUndo
+                    ? "Finish completes the undo."
+                    : "Finish completes the change. Undo puts everything back the way it was before it.")
+            SheetButtons {
+                Button("Later") { model.closeFlow() }
+                    .keyboardShortcut(.cancelAction)
+                if !isUndo {
+                    Button("Undo") { model.confirmUndo(recordID: record.id) }
+                }
+                Button("Finish") { model.finishPending() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             }
@@ -398,12 +538,12 @@ struct AddExtensionSheet: View {
 
     var body: some View {
         let group = Catalog.group(groupID)
-        let check = Catalog.check(text, config: model.draft)
+        let check = model.checkExtension(text)
         VStack(spacing: 0) {
             HStack(spacing: 14) {
                 IconTile(symbol: group?.symbol ?? "doc", tint: group?.tint ?? .accentColor, size: 40)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Add Extension to \(group?.title ?? "Group")").font(.title3.weight(.semibold))
+                    Text("Add Extension to \(group?.title ?? "Category")").font(.title3.weight(.semibold))
                     Text("Files with this extension will follow the group's app.").foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -442,7 +582,7 @@ struct AddExtensionSheet: View {
     }
 
     private func add() {
-        guard case .ok(let ext) = Catalog.check(text, config: model.draft) else { return }
+        guard case .ok(let ext) = model.checkExtension(text) else { return }
         model.closeFlow()
         model.addExtension(ext, to: groupID)
     }
@@ -453,7 +593,7 @@ struct AddExtensionSheet: View {
         case .empty:
             Text("Type the part after the dot.").foregroundStyle(.secondary)
         case .invalid:
-            Label("Use letters, numbers, - or _ only.", systemImage: "xmark.circle.fill").foregroundStyle(.red)
+            Label("Use letters, numbers, -, _ or + only.", systemImage: "xmark.circle.fill").foregroundStyle(.red)
         case .forbidden(let reason):
             Label(reason, systemImage: "hand.raised.fill").foregroundStyle(.red)
         case .alreadyListed(let title):
@@ -467,6 +607,13 @@ struct AddExtensionSheet: View {
                     } else {
                         Label("macOS knows this as \(r.uti).", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
+                    }
+                    let siblings = Linking.siblings(of: ext, in: model.draft, keyFor: TypeResolver.key(for:))
+                    if !siblings.isEmpty {
+                        Label(
+                            "Same macOS type as \(siblings.map { "." + $0 }.joined(separator: " ")). They'll always open in the same app.",
+                            systemImage: "link")
+                        .foregroundStyle(.secondary)
                     }
                     if !r.otherTypes.isEmpty || Catalog.warnings[ext] != nil {
                         Label(

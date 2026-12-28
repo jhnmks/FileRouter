@@ -2,6 +2,8 @@
 
 Companion to `docs/MACOS-NOTES.md`, which keeps what we learned and the safety rules from the original project handoff ("the handoff" below). This file says what was built and why.
 
+> **How to read this file.** Sections 0–13 record how FileRouter was designed and built, milestone by milestone, and describe some things that were planned but never built (`doctor`, `FileRouterPlatformTests` as first described, `HandlerFile.swift`, `original-handlers.json`, `UNINSTALL.txt`, and the config keys `noExtensionFiles` and `extensions`). The current state is in **section 14 (v1.0)** and **section 15 (v1.2)**. Where they disagree with earlier sections, the later sections win.
+
 Labels follow the handoff: **[Tested]** on the owner's Mac, **[Reported]** from docs or other projects, **[Idea]** unchecked. **[OWP]** means "read in OpenWithPanel's source code, not run by us" (https://github.com/zhaojiannet/openwithpanel, MIT). We take ideas from it, not code. If code is ever copied, keep its MIT notice.
 
 ---
@@ -265,7 +267,7 @@ Two more commands use the same conflict-safe logic:
 
 | Command | What it does |
 |---|---|
-| Undo (`⌘Z`, `filerouter undo`) | Reverses the last apply. Can be repeated |
+| Undo (`⌥⌘Z`, `filerouter undo`) | Reverses the last apply. Can be repeated |
 | Restore initial | For every key FileRouter ever touched, put back its entries from `initial.plist`, skipping keys others changed |
 | Restore snapshot (emergency) | Writes a whole snapshot back. Overwrites everything. Explicit confirmation, lists every difference first |
 
@@ -492,7 +494,7 @@ Read-only commands (`status`, `snapshot`, `why`) can be built and run without as
 Changes since section 13:
 
 - **Window:** sidebar layout (`NavigationSplitView`, always visible). Each category has its own detail pane with a drift banner and Fix button, app badges ("Opens now") and per-extension status (matches, pending, drift, unmanaged). The guide opens from the ⓘ button at the sidebar's top right, from Help (⌘?) and once on first launch.
-- **Catalog:** 21 categories in 5 sections.
+- **Catalog:** 20 categories (191 extensions) in 5 sections.
   - Text & Code
   - Documents: PDF, Word Processing, Spreadsheets, Presentations, E-books
   - Media: Images, Video, Audio, Camera RAW, Subtitles
@@ -511,7 +513,24 @@ An audit checklist is in `docs/AUDIT.md`.
 - **Review sheet:** lists changes to your choices (category app, per-extension app or Not Set, added or removed extensions, the binary-file option) even when no file type changes, with a specific reason for each.
 - **Docs:** `HANDOFF.md` was replaced by `docs/MACOS-NOTES.md` (findings, traps, safety rules).
 
-## 15. Open questions (remaining)
+**1.1**
+- Files Without Extension: the status row reads "Files without an extension right now", with LICENSE, Makefile and .zshrc as examples.
+
+## 15. State at v1.2 [audit fixes, 29 Dec 2026]
+
+Every finding in `docs/AUDIT-REPORT.md` is fixed (marked ✅ there). The main changes:
+
+- **One transaction per apply.** The undo record is saved as *pending* before anything is written, records the config before and after, and is marked complete only at the end. An apply or undo that stops midway (quit, crash, failed `lsd` restart) is offered at the next launch (**Finish** / **Undo**) or via `filerouter finish`. Quitting and `install.sh` wait while a change runs.
+- **Undo** always targets the record the user reviewed, reverses choice-only changes too, keeps later config edits in `~/Library/Application Support/FileRouter/config-backups/`, and is marked done only at the end, so a failed undo can be retried on the same record.
+- **What you approve is what runs.** Apply passes the reviewed plan to the engine; if anything changed, nothing is written and the review is shown again. The window reloads the settings file when it becomes active.
+- **Ownership** (`ownership.json`): per managed type, the entries from just before FileRouter took it, and what FileRouter last wrote. Releasing ("Not Set", Stop Managing All) puts the earlier entries back only if FileRouter's entry is still there; otherwise the type is left alone. Built from the undo history on first launch.
+- **Safety guards.** Forbidden types are checked by what macOS says the type *is* (web pages, links, apps, binary programs, Terminal `.command`/`.tool` files, AppleScript, `.jar`, installers, disk images, configuration profiles); any other script type may be set (owner decision D5), at load time, in Add Extension, and again right before writing. A broken or unreadable settings file blocks planning and is never overwritten; links in a dotfiles folder stay links.
+- **Status per macOS type** (`Status.swift` in Core) is shared by the window, the review and the plan. Extensions with one macOS type (`.md`/`.markdown`) are linked and change together (D2). A missing app freezes its types instead of writing it again.
+- **Ask macOS…** runs through the engine with a lock, a snapshot and an undo record, only for declared types.
+- **Tests:** a temporary-folder sandbox with stubbed system hooks (`Tests/FileRouterPlatformTests`); writes never reach the real settings from a test.
+- **Owner decisions:** D1 just before, D2 linked rows, D3 `selftest` removed, D4 no default editor (macOS's text editor is used), D5 any script type may be set; runnable files stay blocked.
+
+## 16. Open questions (remaining)
 
 - Does `LSHandlerPreferredVersions` matter? Tested form has it, OpenWithPanel omits it.
 - Does the setting survive a macOS update? (Test on the next 27.x update.)

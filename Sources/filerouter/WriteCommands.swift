@@ -5,13 +5,11 @@ import Foundation
 enum WriteCommands {
 
     /// Emergency: writes a whole snapshot's LSHandlers back. Overwrites changes made since.
+    /// Asks first, then locks and re-reads; refuses if anything changed while waiting.
     static func restore(id: String, yes: Bool) throws {
-        let lock = try WriteLock()
-        defer { withExtendedLifetime(lock) {} }
-        let snapshots = SnapshotStore()
-        let target = try snapshots.load(id)
-        let store = HandlerStore()
-        let current = try store.readFromDisk()
+        if id == SnapshotStore.initialID { return try restoreInitial(yes: yes) }
+        let target = try SnapshotStore().load(id)
+        let current = try HandlerStore().readFromDisk()
 
         print("restore snapshot \(id) (\(target.createdAt)) over the current LSHandlers.")
         print("this overwrites EVERY change made since then, including by other apps:")
@@ -19,16 +17,34 @@ enum WriteCommands {
         guard current != target.entries else { return print("already identical") }
         guard try confirm("Restore?", yes: yes) else { return print("cancelled") }
 
-        let before = try snapshots.save(current, note: "before restore of \(id)")
-        ok("snapshot \(before.id)")
-        try store.write(target.entries)
-        let back = try store.readFromDisk()
-        if back == target.entries { ok("written and read back") } else {
-            warn("read-back differs from snapshot:")
-            printDiff(target.entries, back, labelA: "snapshot", labelB: "disk")
+        let result = try ApplyCommands.engine().restoreSnapshot(id, shown: current)
+        if result.isExact {
+            ok("written and read back")
+        } else {
+            reportCommit(result)
+            throw CLIError("the settings on disk differ from the snapshot after writing")
         }
-        try LaunchServicesControl.restartLSD()
         ok("lsd restarted")
+    }
+
+    /// Conflict-safe: every type FileRouter manages goes back to how it was just before FileRouter
+    /// took it over, unless another app changed it since. Clears your choices in the settings file.
+    static func restoreInitial(yes: Bool) throws {
+        let engine = ApplyCommands.engine()
+        var config = try ConfigStore().load()
+        config.groups = [:]
+        config.overrides = [:]
+        config.excluded = []
+        let planned = try engine.plan(config)
+        guard !planned.isEmpty else { return print("FileRouter manages nothing; nothing to restore") }
+        print("every type FileRouter manages goes back to how it was before FileRouter.")
+        print("types another app changed since are left alone. your category choices are cleared.")
+        let actual = engine.actualApps(for: Array(Set(planned.changes.flatMap { planned.extensions(for: $0.key) })))
+        ApplyCommands.printPlan(config, actual, planned)
+        guard try confirm("Restore?", yes: yes) else { return print("cancelled") }
+        let report = try engine.apply(config, approved: planned) { print("-> \($0)") }
+        ok("restored \(report.changes.count) type(s); \(report.skippedReleases.count) left alone")
+        if !report.succeeded { throw CLIError("some types didn't go back; run `filerouter status`") }
     }
 
     static func reportCommit(_ r: CommitResult) {

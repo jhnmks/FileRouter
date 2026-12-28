@@ -14,21 +14,42 @@ enum ApplyCommands {
 
     static func loadPlan(_ engine: Engine) throws -> (RouterConfig, [String: String], PlannedApply) {
         let config = try ConfigStore().load()
-        let exts = engine.desired(config).extensions.values.flatMap { $0 }
+        let planned = try engine.plan(config)
+        let exts = planned.changes.flatMap { planned.extensions(for: $0.key) }
         let actual = engine.actualApps(for: Array(Set(exts)))
-        return (config, actual, try engine.plan(config, actual: actual))
+        return (config, actual, planned)
     }
 
     static func describeChange(_ c: Change, _ planned: PlannedApply, actual: [String: String]) -> String {
-        let exts = planned.desired.extensions[c.key]
-        let label = exts.map { $0.map { $0.isEmpty ? "(no extension)" : ".\($0)" }.joined(separator: " ") }
-            ?? TypeResolver.label(for: c.key)
-        let to = c.after.first?.roleAll ?? "macOS default"
-        let changing = exts?.first { actual[$0] != c.after.first?.roleAll } ?? exts?.first
-        let from = changing.flatMap { actual[$0] } ?? "macOS default"
-        if planned.desired.handlers[c.key] == nil { return "\(label): \(from) -> \(to)  (no longer managed)" }
-        if from == to { return "\(label): \(to)  (already opens there; lock in)" }
-        return "\(label): \(from) -> \(to)"
+        let exts = planned.extensions(for: c.key)
+        let label = exts.isEmpty
+            ? TypeResolver.label(for: c.key) : exts.map { $0.isEmpty ? "(no extension)" : ".\($0)" }.joined(separator: " ")
+        let config = (try? ConfigStore().load()) ?? RouterConfig()
+        let s = ChangeSummary.make(
+            c, extensions: exts, actual: actual, isRelease: planned.isRelease(c.key),
+            helperBundleID: Identity.helperBundleID, helperEditor: config.helperEditor)
+        let from = s.from ?? "no app"
+        let to = s.to ?? "macOS decides"
+        switch s.kind {
+        case .release: return "\(label): \(from) -> \(to)  (no longer managed; back to how it was before FileRouter)"
+        case .lockIn: return "\(label): \(to)  (already opens there; lock in)"
+        case .switchApp: return "\(label): \(from) -> \(to)"
+        }
+    }
+
+    static func printPlan(_ config: RouterConfig, _ actual: [String: String], _ planned: PlannedApply) {
+        for issue in config.normalized().issues { warn(issue) }
+        for c in planned.changes { print("   \(describeChange(c, planned, actual: actual))") }
+        for key in planned.skippedReleases {
+            print("   \(TypeResolver.label(for: key)): left alone, another app changed it since; no longer managed")
+        }
+        for (key, app) in planned.frozen.sorted(by: { $0.key < $1.key }) {
+            warn("\(TypeResolver.label(for: key)): \(app) isn't installed, left as it is")
+        }
+        if planned.changes.isEmpty && planned.choicesChanged { print("   only your choices change; no file type changes") }
+        if planned.needsHelper {
+            print("files without an extension go through FileRouter Helper -> \(config.helperEditor ?? "macOS's text editor")")
+        }
     }
 
     static func plan() throws {
@@ -36,28 +57,27 @@ enum ApplyCommands {
         let (config, actual, planned) = try loadPlan(engine)
         print("config: \(Paths().configFile.path)")
         print("groups: \(config.groups.isEmpty ? "none set" : config.groups.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", "))")
-        if planned.changes.isEmpty { return print("nothing to change") }
+        if planned.isEmpty { return print("nothing to change") }
         print("\(planned.changes.count) change(s):")
-        for c in planned.changes { print("   \(describeChange(c, planned, actual: actual))") }
-        if planned.needsHelper { print("files without an extension go through FileRouter Helper -> \(config.helperEditor)") }
+        printPlan(config, actual, planned)
     }
 
     static func apply(yes: Bool) throws {
         let engine = engine()
         let (config, actual, planned) = try loadPlan(engine)
-        guard !planned.changes.isEmpty else { return print("nothing to change") }
-        for c in planned.changes { print("   \(describeChange(c, planned, actual: actual))") }
+        guard !planned.isEmpty else { return print("nothing to change") }
+        printPlan(config, actual, planned)
         guard try confirm("Apply \(planned.changes.count) change(s)?", yes: yes) else { return print("cancelled") }
-        let report = try engine.apply(config, actual: actual) { print("-> \($0)") }
-        ok("snapshot \(report.snapshotID)")
-        if !report.commitExact { warn("disk differed from what was written; run `filerouter status`") }
+        let report = try engine.apply(config, approved: planned) { print("-> \($0)") }
+        if let id = report.snapshotID { ok("snapshot \(id)") }
         for v in report.verifications {
             let label = v.ext.isEmpty ? "(no extension)" : ".\(v.ext)"
-            if v.ok { ok("\(label) opens with \(v.expected)") } else {
-                warn("\(label) opens with \(v.actual ?? "nothing"), expected \(v.expected)")
+            if v.ok { ok("\(label) opens with \(v.actual ?? "macOS's choice")") } else {
+                warn("\(label) opens with \(v.actual ?? "nothing"), expected \(v.expected ?? "another app")")
             }
         }
-        if !report.failures.isEmpty { print("some changes didn't take effect; the window can ask macOS to set them") }
+        if !report.commitExact { throw CLIError("the settings on disk differ from what was written; run `filerouter status`") }
+        if !report.failures.isEmpty { throw CLIError("\(report.failures.count) change(s) didn't take effect") }
     }
 
     static func undo(yes: Bool) throws {
@@ -66,19 +86,32 @@ enum ApplyCommands {
         print("undo \"\(preview.record.note)\" from \(preview.record.date):")
         for c in preview.plan.changes { print("   \(describe(c))") }
         for c in preview.plan.conflicts { warn("\(c.key) was changed by something else since; it will be left alone") }
+        if preview.record.hadConfig != nil { print("   your settings file goes back to how it was before") }
         guard try confirm("Undo?", yes: yes) else { return print("cancelled") }
-        let report = try engine.undo { print("-> \($0)") }
-        ok("reverted \(report.reverted.count) key(s), skipped \(report.conflicts.count)")
+        let report = try engine.undo(recordID: preview.record.id) { print("-> \($0)") }
+        ok("reverted \(report.reverted.count) type(s), skipped \(report.conflicts.count)")
+        if let backup = report.configBackup { ok("your later edits to the settings file were saved to \(backup.path)") }
+        if !report.failures.isEmpty { throw CLIError("\(report.failures.count) type(s) didn't go back") }
     }
 
-    static func groups() {
-        let config = (try? ConfigStore().load()) ?? RouterConfig()
+    static func finish(yes: Bool) throws {
+        let engine = engine()
+        guard let record = try engine.pendingRecord() else { return print("nothing to finish") }
+        let what = record.undoStartedAt != nil ? "the undo started" : "the change"
+        print("\(what) on \(record.date) didn't finish.")
+        guard try confirm("Finish it?", yes: yes) else { return print("cancelled") }
+        _ = try engine.finishPending { print("-> \($0)") }
+        ok("finished")
+    }
+
+    static func groups() throws {
+        let config = try ConfigStore().load()
         for g in Catalog.groups {
             print("\(g.title) [\(g.id)]\(config.groups[g.id].map { " -> \($0)" } ?? "")")
             for ext in config.extensions(of: g) {
                 let r = TypeResolver.resolve(ext)
                 let note = Catalog.warnings[ext].map { "  ! \($0)" } ?? ""
-                print("   .\(ext.padding(toLength: 10, withPad: " ", startingAt: 0)) \(r?.uti ?? "?")\(r?.isDynamic == true ? " (by extension)" : "")\(note)")
+                print("   .\(ext.padding(toLength: 12, withPad: " ", startingAt: 0)) \(r?.uti ?? "?")\(r?.isDynamic == true ? " (by extension)" : "")\(note)")
             }
         }
     }

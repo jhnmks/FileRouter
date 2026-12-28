@@ -20,6 +20,8 @@ struct GroupItem: Identifiable {
 
 struct ChangeRow: Identifiable {
     let id: String
+    let key: HandlerKey
+    let extensions: [String]
     let label: String
     let uti: String?
     let ext: String
@@ -28,10 +30,11 @@ struct ChangeRow: Identifiable {
     /// Bundle ID afterwards (nil = back to macOS default).
     let to: String?
     let viaHelper: Bool
-    let isRelease: Bool
-    /// Already opens in the chosen app; the change only saves it so other apps can't take it over.
-    let isLockIn: Bool
+    let kind: ChangeSummary.Kind
     let warnings: [String]
+    var isRelease: Bool { kind == .release }
+    /// Already opens in the chosen app; the change only saves it so other apps can't take it over.
+    var isLockIn: Bool { kind == .lockIn }
 }
 
 enum AppChoice: Hashable {
@@ -62,36 +65,77 @@ enum Stage {
     case undoReview(UndoPreview)
     case undone(UndoReport)
     case failed(String)
+    /// An apply or undo stopped midway (quit, crash, failed restart). Offer to finish or undo it.
+    case recovery(JournalRecord)
+    case asked([Engine.AskResult])
 }
 
 @MainActor
 @Observable
 final class AppModel {
     private(set) var groups: [GroupItem] = []
-    private(set) var draft = RouterConfig()
-    private(set) var saved = RouterConfig()
+    var draft = RouterConfig()
+    var saved = RouterConfig()
     private(set) var actual: [String: String] = [:]
     private(set) var candidates: [String: [AppRef]] = [:]
     private(set) var extraApps: [AppRef] = []
     private(set) var changes: [ChangeRow] = []
     private(set) var planError: String?
+    /// The settings file can't be read or has a mistake. While set, nothing can be planned or applied.
+    private(set) var configProblem: String?
+    /// Entries in the settings file that were ignored (uppercase fixed silently; invalid ones listed here).
+    private(set) var configIssues: [String] = []
     private(set) var isLoading = true
     private(set) var canUndo = false
     private(set) var helperStatus: HelperStatus?
-    private(set) var stage: Stage = .review
-    private(set) var progress = ""
+    var stage: Stage = .review
+    var progress = ""
     var search = "" {
         didSet { keepSelectionVisible() }
     }
-    var expanded: Set<String> = []
     /// Category shown in the detail pane.
     var selection: String? = Catalog.groups.first?.id
     var flow: Flow?
     var alert: String?
 
+    /// Shown above the review when it had to be refreshed (settings changed since it was shown).
+    var reviewNotice: String?
+    /// Types FileRouter would release but another app changed since; left alone.
+    private(set) var skippedReleases: [HandlerKey] = []
+    /// Types whose chosen app isn't installed; left as they are.
+    private(set) var missingApps: [HandlerKey: String] = [:]
+    /// Shared status logic (Core), rebuilt when choices or what macOS reports change.
+    private(set) var statusContext: StatusContext?
+    /// The choices before Stop Managing All, put back if the review is cancelled.
+    @ObservationIgnored var draftBeforeReset: RouterConfig?
+    /// What the review sheet showed. Apply passes it on, so what runs is what was approved.
+    @ObservationIgnored var lastPlan: PlannedApply?
+    /// What a plan reads from disk, loaded in the background by `refresh` (audit M14).
+    @ObservationIgnored private var inputs: Engine.Inputs?
+
     @ObservationIgnored let icons = IconCache()
     @ObservationIgnored let engine: Engine
     @ObservationIgnored private var appCache: [String: AppRef?] = [:]
+
+    /// For the app delegate: quitting is refused while an apply or undo is running.
+    nonisolated(unsafe) static weak var current: AppModel?
+
+    var isBusy: Bool {
+        if case .working = stage { return true }
+        return false
+    }
+
+    /// FileRouter should live in Applications: macOS remembers the helper's location, and a copy
+    /// in a build folder or a download can move or disappear.
+    var locationWarning: String? {
+        let path = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path.hasPrefix("/Applications/") || path.hasPrefix(home + "/Applications/") { return nil }
+        if !Engine.isLastingLocation(Bundle.main.bundleURL) {
+            return "FileRouter is running from a temporary location. Move it to your Applications folder and open it from there."
+        }
+        return "FileRouter isn't in your Applications folder. Move it there before setting up files without an extension, or that setting may stop working when this copy moves."
+    }
 
     init() {
         let helpers = Bundle.main.bundleURL.appending(path: "Contents/Helpers")
@@ -102,10 +146,14 @@ final class AppModel {
         engine = Engine(
             helperAppURL: hasHelper ? helper : nil,
             resolver: hasCLI ? Resolvers.child(executable: cli) : Resolvers.inProcess)
+        Self.current = self
         loadConfig()
         refresh()
-        // Show the guide once, the first time FileRouter opens.
-        if !UserDefaults.standard.bool(forKey: Self.guideShownKey) {
+        if let pending = try? engine.pendingRecord() {
+            stage = .recovery(pending)
+            flow = .changes
+        } else if !UserDefaults.standard.bool(forKey: Self.guideShownKey) {
+            // Show the guide once, the first time FileRouter opens.
             UserDefaults.standard.set(true, forKey: Self.guideShownKey)
             flow = .guide
         }
@@ -113,83 +161,37 @@ final class AppModel {
 
     private static let guideShownKey = "didShowGuide"
 
-    func showGuide() { flow = .guide }
+    func showGuide() {
+        guard !isBusy else { return }
+        flow = .guide
+    }
 
     // MARK: Derived state
 
-    var hasPendingWork: Bool { !changes.isEmpty || draft != saved }
-    var switchingChanges: [ChangeRow] { changes.filter { !$0.isLockIn } }
-    var lockInChanges: [ChangeRow] { changes.filter(\.isLockIn) }
+    var hasPendingWork: Bool { configProblem == nil && (!changes.isEmpty || draft != saved) }
+    var switchingChanges: [ChangeRow] { changes.filter { $0.kind == .switchApp } }
+    var lockInChanges: [ChangeRow] { changes.filter { $0.kind == .lockIn } }
+    var releaseChanges: [ChangeRow] { changes.filter { $0.kind == .release } }
 
-    /// Plain reasons for choices that change nothing in macOS right now.
+    /// Plain reasons for "Not Set" choices that change nothing in macOS right now.
     var quietChoiceNotes: [String] {
+        let newlyExcluded = draft.excluded.subtracting(saved.excluded)
+        let releasing = Set(releaseChanges.flatMap { row in row.extensions })
+        let quiet = newlyExcluded.filter { !releasing.contains($0) }.sorted()
+        let noApp = quiet.filter { actual[$0] == nil }
+        let withApp = quiet.filter { actual[$0] != nil }
         var notes: [String] = []
-        let excludedNoApp = draft.excluded.subtracting(saved.excluded).filter { actual[$0] == nil }.sorted()
-        if !excludedNoApp.isEmpty {
-            let list = excludedNoApp.map { ".\($0)" }.joined(separator: " ")
-            notes.append("\(list) \(excludedNoApp.count == 1 ? "is" : "are") left to macOS. No app opens \(excludedNoApp.count == 1 ? "it" : "them") today, so nothing changes now.")
+        if !noApp.isEmpty {
+            let list = noApp.map { ".\($0)" }.joined(separator: " ")
+            notes.append("\(list) \(noApp.count == 1 ? "is" : "are") left to macOS. No app opens \(noApp.count == 1 ? "it" : "them") today, so nothing changes now.")
         }
-        let excludedWithApp = draft.excluded.subtracting(saved.excluded).filter { actual[$0] != nil }.sorted()
-        if !excludedWithApp.isEmpty {
-            let list = excludedWithApp.map { ".\($0)" }.joined(separator: " ")
-            notes.append("\(list) \(excludedWithApp.count == 1 ? "is" : "are") left to macOS and keep\(excludedWithApp.count == 1 ? "s" : "") opening in the app it uses now.")
+        if !withApp.isEmpty {
+            let list = withApp.map { ".\($0)" }.joined(separator: " ")
+            notes.append("\(list) \(withApp.count == 1 ? "is" : "are") left to macOS, which keeps opening \(withApp.count == 1 ? "it" : "them") in the app it uses now.")
         }
         return notes
     }
 
-    struct SettingChange: Identifiable {
-        let id: String
-        let symbol: String
-        let title: String
-        let detail: String
-    }
-
-    /// What changed in FileRouter's own settings since the last apply, in plain words.
-    /// Some of these change no file type (for example Not Set on an extension nothing opens).
-    var settingChanges: [SettingChange] {
-        var out: [SettingChange] = []
-        func appName(_ id: String?) -> String { id.map { name(for: $0) } ?? "Not Set" }
-        for g in Catalog.groups where draft.groups[g.id] != saved.groups[g.id] {
-            out.append(SettingChange(
-                id: "group-\(g.id)", symbol: g.symbol, title: g.title,
-                detail: "\(appName(saved.groups[g.id])) → \(appName(draft.groups[g.id]))"))
-        }
-        func label(_ ext: String, _ c: RouterConfig) -> String {
-            if c.excluded.contains(ext) { return "Not Set (macOS decides)" }
-            if let id = c.overrides[ext] { return name(for: id) }
-            return "Same as category"
-        }
-        let exts = Set(draft.overrides.keys).union(saved.overrides.keys).union(draft.excluded).union(saved.excluded)
-        for ext in exts.sorted() where label(ext, draft) != label(ext, saved) {
-            out.append(SettingChange(
-                id: "ext-\(ext)", symbol: "doc", title: ".\(ext)",
-                detail: "\(label(ext, saved)) → \(label(ext, draft))"))
-        }
-        for g in Catalog.groups {
-            let before = Set(saved.custom[g.id] ?? []), after = Set(draft.custom[g.id] ?? [])
-            for ext in after.subtracting(before).sorted() {
-                out.append(SettingChange(id: "add-\(ext)", symbol: "plus.circle", title: ".\(ext)", detail: "Added to \(g.title)"))
-            }
-            for ext in before.subtracting(after).sorted() {
-                out.append(SettingChange(id: "rm-\(ext)", symbol: "minus.circle", title: ".\(ext)", detail: "Removed from \(g.title)"))
-            }
-        }
-        if draft.binaryAction != saved.binaryAction {
-            func text(_ a: BinaryAction) -> String {
-                switch a {
-                case .reveal: "Show in Finder"
-                case .editor: "Open in the same app"
-                case .original: "Open in TextEdit"
-                }
-            }
-            out.append(SettingChange(
-                id: "binary", symbol: "doc.badge.ellipsis", title: "Files that aren't text",
-                detail: "\(text(saved.binaryAction)) → \(text(draft.binaryAction))"))
-        }
-        return out
-    }
-    /// Nothing edited, yet the system differs from what was applied: another app took types over.
-    var showsDriftBanner: Bool { draft == saved && !changes.isEmpty && !isLoading }
     var helperIsBundled: Bool { engine.helperAppURL != nil }
 
     var visibleGroups: [GroupItem] {
@@ -223,11 +225,6 @@ final class AppModel {
         }
     }
 
-    func isExpanded(_ id: String) -> Bool { expanded.contains(id) || !normalizedSearch.isEmpty }
-
-    func setExpanded(_ id: String, _ value: Bool) {
-        if value { expanded.insert(id) } else { expanded.remove(id) }
-    }
 
     // MARK: Apps and labels
 
@@ -253,13 +250,6 @@ final class AppModel {
             list.insert(ref, at: 0)
         }
         return list
-    }
-
-    func extensionsLine(_ item: GroupItem) -> String {
-        if item.group.isNoExtension { return item.group.summary }
-        let exts = item.formats.map { "." + $0.ext }
-        let shown = exts.prefix(7).joined(separator: "  ")
-        return exts.count > 7 ? "\(shown)  +\(exts.count - 7) more" : shown
     }
 
     struct AppUsage: Identifiable {
@@ -291,81 +281,44 @@ final class AppModel {
         }
     }
 
-    /// "Now opens in Xcode" style summary for a group, from what macOS actually does.
-    func nowLine(_ item: GroupItem) -> String? {
-        let exts = item.group.isNoExtension ? [""] : item.formats.map(\.ext)
-        guard !exts.isEmpty else { return nil }
-        var counts: [String: Int] = [:]
-        var unassigned = 0
-        for ext in exts {
-            if let app = actual[ext] { counts[app, default: 0] += 1 } else { unassigned += 1 }
-        }
-        let ranked = counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-        let none = unassigned > 0 ? "\(unassigned) with no app" : nil
-        guard let top = ranked.first else { return "No app opens these yet" }
-        let lead = ranked.count == 1 ? "Opens in \(name(for: top.key))" : "Mostly opens in \(name(for: top.key))"
-        let others = ranked.count > 1 ? "\(ranked.count - 1) other app\(ranked.count > 2 ? "s" : "")" : nil
-        return ([lead] + [others, none].compactMap { $0 }).joined(separator: " · ")
+    /// Status of one extension ("" = files without an extension), from the same logic as the plan.
+    func status(ext: String) -> ExtensionStatus {
+        statusContext?.status(of: ext) ?? .unmanaged(now: actual[ext])
     }
-
-    enum FormatStatus {
-        /// Nothing chosen in FileRouter; macOS decides.
-        case unmanaged(now: String?)
-        /// Opens with the chosen app.
-        case matches(String)
-        /// You changed the choice; it takes effect when you apply.
-        case pending(now: String?, chosen: String)
-        /// Applied, but something else opens it now (taken over, or not effective yet).
-        case drift(now: String?, chosen: String)
-    }
-
-    /// The app chosen for an extension in `config` ("" = files without extension), or nil if unmanaged.
-    private func chosen(_ ext: String, _ group: TypeGroup, in config: RouterConfig) -> String? {
-        guard !group.isReadOnly else { return nil }
-        if group.isNoExtension { return config.groups[group.id] }
-        if config.excluded.contains(ext) { return nil }
-        return config.overrides[ext] ?? config.groups[group.id]
-    }
-
-    /// What LaunchServices should report: files without extension go to the helper.
-    private func expected(_ chosen: String, _ group: TypeGroup) -> String {
-        (group.isNoExtension ? Identity.helperBundleID : chosen).lowercased()
-    }
-
-    func status(ext: String, in group: TypeGroup) -> FormatStatus {
-        let now = actual[ext]
-        let wanted = chosen(ext, group, in: draft)
-        let applied = chosen(ext, group, in: saved)
-        guard let wanted else { return .unmanaged(now: now) }
-        if now == expected(wanted, group) { return .matches(wanted) }
-        if wanted.lowercased() != applied?.lowercased() { return .pending(now: now, chosen: wanted) }
-        return .drift(now: now, chosen: wanted)
-    }
-
-    func formatStatus(_ f: FormatItem, in group: TypeGroup) -> FormatStatus { status(ext: f.ext, in: group) }
 
     struct Health {
         var drift: [String] = []
         var pending: [String] = []
-        var matching = 0
-        var total = 0
+        var releasing: [String] = []
+        var missing: [String] = []
     }
 
-    /// How many extensions in a category match, wait for apply, or were taken over.
+    /// How many extensions in a category wait for apply, were taken over, or have a missing app.
     func health(_ item: GroupItem) -> Health {
         var h = Health()
         guard !actual.isEmpty else { return h }
         let exts = item.group.isNoExtension ? [""] : item.formats.map(\.ext)
         for ext in exts {
-            h.total += 1
-            switch status(ext: ext, in: item.group) {
+            switch status(ext: ext) {
             case .drift: h.drift.append(ext)
             case .pending: h.pending.append(ext)
-            case .matches: h.matching += 1
-            case .unmanaged: break
+            case .releasing: h.releasing.append(ext)
+            case .appMissing: h.missing.append(ext)
+            case .matches, .unmanaged: break
             }
         }
         return h
+    }
+
+    /// Drift the next apply would actually fix (a Fix button that changes nothing is worse than none).
+    func fixable(_ exts: [String]) -> Bool {
+        let keys = Set(exts.compactMap { TypeResolver.key(for: $0) })
+        return changes.contains { row in keys.contains(row.key) }
+    }
+
+    /// Other extensions that always change together with this one (one macOS type).
+    func linked(_ ext: String) -> [String] {
+        Linking.siblings(of: ext, in: draft, keyFor: TypeResolver.key(for:))
     }
 
     /// Second line in the sidebar: the chosen app.
@@ -377,8 +330,12 @@ final class AppModel {
 
     /// Small note after the status: "own app" when the extension doesn't follow its category.
     func formatNotes(_ f: FormatItem) -> String? {
-        if draft.excluded.contains(f.ext) { return "not set, macOS decides" }
-        return draft.overrides[f.ext] != nil ? "own app" : nil
+        var parts: [String] = []
+        if draft.excluded.contains(f.ext) { parts.append("not set, macOS decides") }
+        else if draft.overrides[f.ext] != nil { parts.append("own app") }
+        let siblings = linked(f.ext)
+        if !siblings.isEmpty { parts.append("linked with " + siblings.map { ".\($0)" }.joined(separator: " ")) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// Hover text for an extension, in plain words.
@@ -398,6 +355,7 @@ final class AppModel {
     }
 
     func setGroup(_ g: TypeGroup, _ choice: AppChoice) {
+        guard !isBusy else { return }
         switch choice {
         case .app(let id): draft.groups[g.id] = id
         case .unset, .inherit: draft.groups[g.id] = nil
@@ -414,22 +372,27 @@ final class AppModel {
         return .app(app(for: id)?.bundleID ?? id)
     }
 
+    /// Linked extensions (one macOS type) always change together (owner decision D2).
     func setFormat(_ ext: String, _ choice: AppChoice) {
+        let all = [ext] + linked(ext)
+        func apply(_ id: String?, excluded: Bool) {
+            for e in all {
+                draft.overrides[e] = id
+                if excluded { draft.excluded.insert(e) } else { draft.excluded.remove(e) }
+            }
+        }
         switch choice {
-        case .app(let id):
-            draft.overrides[ext] = id
-            draft.excluded.remove(ext)
-        case .inherit:
-            draft.overrides[ext] = nil
-            draft.excluded.remove(ext)
-        case .unset:
-            draft.overrides[ext] = nil
-            draft.excluded.insert(ext)
+        case .app(let id): apply(id, excluded: false)
+        case .inherit: apply(nil, excluded: false)
+        case .unset: apply(nil, excluded: true)
         case .other:
             pickOtherApp { [weak self] id in
-                self?.draft.overrides[ext] = id
-                self?.draft.excluded.remove(ext)
-                self?.recompute()
+                guard let self else { return }
+                for e in all {
+                    self.draft.overrides[e] = id
+                    self.draft.excluded.remove(e)
+                }
+                self.recompute()
             }
             return
         }
@@ -437,8 +400,8 @@ final class AppModel {
     }
 
     func inheritLabel(for group: TypeGroup) -> String {
-        guard let id = draft.groups[group.id] else { return "Same as Group (Not Set)" }
-        return "Same as Group (\(name(for: id)))"
+        guard let id = draft.groups[group.id] else { return "Same as Category (Not Set)" }
+        return "Same as Category (\(name(for: id)))"
     }
 
     func setBinaryAction(_ action: BinaryAction) {
@@ -449,7 +412,7 @@ final class AppModel {
     func addExtension(_ ext: String, to groupID: String) {
         draft.custom[groupID, default: []].append(ext)
         buildGroups()
-        expanded.insert(groupID)
+        selection = groupID
         refresh()
     }
 
@@ -463,17 +426,29 @@ final class AppModel {
     }
 
     func discard() {
+        guard !isBusy else { return }
         draft = saved
         buildGroups()
         recompute()
     }
 
-    func resetAll() {
+    /// Every type FileRouter manages goes back to how it was before FileRouter (types other apps
+    /// changed since are left alone). Cancelling the review puts the choices back.
+    func stopManagingAll() {
+        guard !isBusy else { return }
+        draftBeforeReset = draft
         draft.groups = [:]
         draft.overrides = [:]
         draft.excluded = []
         recompute()
-        if hasPendingWork { beginApply() }
+        if hasPendingWork {
+            beginApply()
+        } else {
+            draft = draftBeforeReset ?? draft
+            draftBeforeReset = nil
+            recompute()
+            alert = "FileRouter doesn't manage any file types right now."
+        }
     }
 
     private func pickOtherApp(_ done: @escaping (String) -> Void) {
@@ -484,7 +459,11 @@ final class AppModel {
             panel.directoryURL = URL(fileURLWithPath: "/Applications")
             panel.prompt = "Choose"
             panel.message = "Choose the app to open these files with."
-            guard panel.runModal() == .OK, let url = panel.url, let ref = AppDirectory.app(at: url) else { return }
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            guard let ref = AppDirectory.app(at: url) else {
+                report("\(url.deletingPathExtension().lastPathComponent) can't be used: it has no bundle identifier, so macOS can't remember it as a default app.")
+                return
+            }
             guard ref.id != Identity.helperBundleID, ref.id != Identity.appBundleID else {
                 alert = "FileRouter can't open files itself. Choose an editor or viewer."
                 return
@@ -496,18 +475,65 @@ final class AppModel {
 
     // MARK: Loading
 
-    private func loadConfig() {
+    /// A broken file is never replaced with defaults: planning and Apply stay blocked until it's fixed.
+    func loadConfig() {
         do {
-            saved = try ConfigStore().load()
+            saved = try ConfigStore(paths: engine.paths).load()
+            configProblem = nil
+            configIssues = saved.normalized().issues
         } catch {
-            alert = "Your settings file couldn't be read, so FileRouter started with defaults. (\(error.localizedDescription))"
+            configProblem = Self.friendly(error)
+            configIssues = []
             saved = RouterConfig()
         }
         draft = saved
         buildGroups()
     }
 
-    private func buildGroups() {
+    func retryConfig() {
+        loadConfig()
+        recompute()
+    }
+
+    /// Moves the broken file to a backup and starts with empty settings.
+    func startOverConfig() {
+        let confirm = NSAlert()
+        confirm.messageText = "Start Over With New Settings?"
+        confirm.informativeText = "Your current settings file is moved to a backup folder, and FileRouter starts with nothing chosen. Your file types are not changed until you apply."
+        confirm.addButton(withTitle: "Start Over")
+        confirm.addButton(withTitle: "Cancel")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            let backup = try ConfigStore(paths: engine.paths).backupAndRemove()
+            alert = "Your old settings file was saved to \(backup.path)."
+        } catch {
+            alert = "Couldn't move the settings file: \(error.localizedDescription)"
+            return
+        }
+        retryConfig()
+    }
+
+    /// Validates an extension typed into Add Extension, including what macOS says its type is.
+    func checkExtension(_ raw: String) -> Catalog.ExtensionCheck {
+        let check = Catalog.check(raw, config: draft)
+        guard case .ok(let ext) = check else { return check }
+        if let why = TypeGuard.reason(forExtension: ext) { return .forbidden(why) }
+        // One macOS type can only open in one app, so it can't sit in two categories (audit H6).
+        if let groupID = addingTo,
+            let other = Linking.otherCategory(sharing: ext, adding: groupID, in: draft, keyFor: TypeResolver.key(for:))
+        {
+            return .forbidden("macOS treats .\(ext) as the same type as .\(other.ext) in \(other.group.title), so they always open in the same app. Add it there instead.")
+        }
+        return check
+    }
+
+    /// The category Add Extension is open for.
+    var addingTo: String? {
+        if case .addExtension(let id) = flow { return id }
+        return nil
+    }
+
+    func buildGroups() {
         groups = Catalog.groups.map { g in
             let formats = g.isNoExtension ? [] : draft.extensions(of: g).map {
                 FormatItem(ext: $0, resolved: TypeResolver.resolve($0), isCustom: !g.extensions.contains($0))
@@ -516,271 +542,176 @@ final class AppModel {
         }
     }
 
-    func refresh() {
+    /// Picks up edits made to the settings file outside the window (dotfiles, command line).
+    /// Unapplied edits in the window are kept; if the file changed underneath them, the user is told.
+    func reloadConfigFromDisk() {
+        // While an apply's results are on their way, the file is already new and `saved` not yet.
+        guard !isBusy, pendingUpdates.isEmpty else { return }
+        let store = ConfigStore(paths: engine.paths)
+        let onDisk: RouterConfig?
+        do { onDisk = try store.load() } catch {
+            if configProblem == nil { loadConfig(); recompute() }
+            return
+        }
+        guard onDisk != saved || configProblem != nil else { return }
+        if draft == saved {
+            loadConfig()
+        } else {
+            loadConfigKeepingDraft()
+            alert = "Your settings file was changed outside FileRouter. Your unapplied edits are kept; review them before applying."
+        }
+        recompute()
+    }
+
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var recheckTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshGeneration = 0
+    /// Updates to run together with the next results (for example the newly saved choices after an
+    /// apply), so saved choices and what macOS reports always change at the same moment.
+    @ObservationIgnored private var pendingUpdates: [@MainActor () -> Void] = []
+
+    /// Reads what macOS does now. Only the newest refresh's results are used.
+    func refresh(then update: (@MainActor () -> Void)? = nil) {
+        if update == nil && isBusy { return }
+        if let update { pendingUpdates.append(update) } else { reloadConfigFromDisk() }
+        refreshTask?.cancel()
+        recheckTask?.cancel()
+        refreshGeneration += 1
+        let generation = refreshGeneration
         isLoading = true
         let engine = engine
         let perGroup = groups.map { ($0.id, $0.group.isNoExtension ? [""] : $0.formats.map(\.ext)) }
         let exts = perGroup.flatMap(\.1)
-        Task {
+        refreshTask = Task {
+            let configs = [draft, saved]
             let result = await Task.detached {
-                var actual = engine.actualApps(for: exts)
-                // Right after an install or lsd restart, LaunchServices can briefly answer with the
-                // fallback app. If our helper entry exists but isn't used yet, ask again for a few seconds.
-                let helperEntry = ((try? HandlerStore(paths: engine.paths).readFromDisk()) ?? [])
-                    .contains { $0.key == Desired.noExtensionKey && $0.roleAll?.lowercased() == Identity.helperBundleID }
-                var tries = 0
-                while helperEntry, actual[""] != Identity.helperBundleID, tries < 8 {
-                    try? await Task.sleep(for: .milliseconds(500))
-                    tries += 1
-                    if let now = engine.actualApps(for: [""])[""] { actual[""] = now }
-                }
+                let actual = engine.actualApps(for: exts)
                 var cands: [String: [AppRef]] = [:]
                 for (id, e) in perGroup { cands[id] = AppDirectory.candidates(forExtensions: e) }
                 let canUndo = ((try? engine.undoPreview()) ?? nil) != nil
-                return (actual, cands, engine.helperStatus(), canUndo)
+                let inputs = Result { try engine.loadInputs(for: configs) }
+                return (actual, cands, engine.helperStatus(), canUndo, inputs)
             }.value
+            guard generation == refreshGeneration, !Task.isCancelled else { return }
+            let updates = pendingUpdates
+            pendingUpdates = []
+            for u in updates { u() }
             actual = result.0
             candidates = result.1
             helperStatus = result.2
             canUndo = result.3
+            switch result.4 {
+            case .success(let loaded):
+                inputs = loaded
+            case .failure(let error):
+                inputs = nil
+                planError = Self.friendly(error)
+            }
             appCache = [:]
             isLoading = false
+            if !updates.isEmpty {
+                // File icons follow the default app, so they change after an apply or undo.
+                icons.clearFileIcons()
+                buildGroups()
+            }
             recompute()
+            recheckFilesWithoutExtension(generation)
         }
     }
 
-    private func recompute() {
+    /// Right after an install or lsd restart, LaunchServices can briefly answer with the fallback app
+    /// for files without an extension. If FileRouter's entry is there but not used yet, ask again for
+    /// a few seconds, without holding back the other results.
+    private func recheckFilesWithoutExtension(_ generation: Int) {
+        let engine = engine
+        recheckTask = Task {
+            let ours = await Task.detached {
+                ((try? HandlerStore(paths: engine.paths).readFromDisk()) ?? [])
+                    .contains { $0.key == Desired.noExtensionKey && $0.roleAll?.lowercased() == Identity.helperBundleID }
+            }.value
+            guard ours else { return }
+            for _ in 0..<8 where actual[""] != Identity.helperBundleID {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard generation == refreshGeneration, !Task.isCancelled else { return }
+                let now = await Task.detached { engine.actualApps(for: [""])[""] }.value
+                guard generation == refreshGeneration else { return }
+                if let now, now != actual[""] {
+                    actual[""] = now
+                    recompute()
+                }
+            }
+        }
+    }
+
+    func recompute() {
+        guard configProblem == nil else {
+            changes = []
+            planError = nil
+            return
+        }
         do {
-            let planned = try engine.plan(draft, actual: actual)
+            guard let inputs else { return }
+            let planned = try engine.plan(draft, inputs: inputs)
+            lastPlan = planned
+            skippedReleases = planned.skippedReleases
+            missingApps = planned.frozen
+            statusContext = StatusContext(
+                draft: draft, saved: saved, actual: actual, helperBundleID: Identity.helperBundleID,
+                missingApps: Set(planned.frozen.values), keyFor: TypeResolver.key(for:))
+            configIssues = draft.normalized().issues + Linking.conflicts(in: draft, keyFor: TypeResolver.key(for:))
             changes = planned.changes.map { row(for: $0, planned) }
             planError = nil
         } catch {
+            lastPlan = nil
             changes = []
-            planError = "\(error)"
+            planError = Self.friendly(error)
         }
     }
 
     private func row(for change: Change, _ planned: PlannedApply) -> ChangeRow {
-        let exts = planned.desired.extensions[change.key] ?? TypeResolver.probeExtension(for: change.key).map { [$0] } ?? []
-        let target = change.after.first?.roleAll
-        // Show the "from" app of an extension that actually changes (.cxx, not .cpp).
-        let first = exts.first { actual[$0] != target } ?? exts.first ?? ""
+        let exts = planned.extensions(for: change.key)
+        let summary = ChangeSummary.make(
+            change, extensions: exts, actual: actual, isRelease: planned.isRelease(change.key),
+            helperBundleID: Identity.helperBundleID, helperEditor: draft.helperEditor)
         let label = change.key == Desired.noExtensionKey
             ? "Files without extension"
             : (exts.isEmpty ? TypeResolver.label(for: change.key) : exts.map { "." + $0 }.joined(separator: "  "))
-        let to = change.after.first?.roleAll
-        let viaHelper = change.key == Desired.noExtensionKey && to == Identity.helperBundleID
         var uti: String?
         if case .contentType(let id) = change.key { uti = id }
-        let lockIn = to != nil && !exts.isEmpty && exts.allSatisfy { actual[$0] == to?.lowercased() }
+        let first = exts.first { actual[$0] != summary.to?.lowercased() } ?? exts.first ?? ""
         return ChangeRow(
-            id: change.key.description, label: label, uti: uti, ext: first, from: actual[first],
-            to: viaHelper ? draft.helperEditor : to, viaHelper: viaHelper,
-            isRelease: planned.desired.handlers[change.key] == nil, isLockIn: lockIn,
-            warnings: exts.compactMap { Catalog.warnings[$0] })
+            id: change.key.description, key: change.key, extensions: exts, label: label, uti: uti, ext: first,
+            from: summary.from, to: summary.to,
+            viaHelper: change.key == Desired.noExtensionKey && summary.kind != .release,
+            kind: summary.kind, warnings: exts.compactMap { Catalog.warnings[$0] })
     }
 
-    // MARK: Apply and undo
-
-    func beginApply() {
-        stage = .review
-        flow = .changes
-    }
-
-    func confirmApply() {
-        stage = .working
-        progress = "Starting…"
-        let engine = engine, config = draft, actual = actual
-        Task {
-            do {
-                let report = try await Task.detached {
-                    try engine.apply(config, actual: actual) { message in
-                        Task { @MainActor [weak self] in self?.progress = message }
-                    }
-                }.value
-                saved = config
-                stage = .applied(report)
-            } catch {
-                stage = .failed("\(error)")
-            }
-            refresh()
+    /// Plain words for an error: FileRouter's own errors explain themselves; others use macOS's text.
+    static func friendly(_ error: Error) -> String {
+        switch error {
+        case let e as EngineError: e.description
+        case let e as ConfigError: e.description
+        case let e as HandlerStoreError: e.description
+        case let e as JournalError: e.description
+        case let e as OwnershipError: e.description
+        case let e as LockError: e.description
+        case let e as SnapshotError: e.description
+        case let e as LSDError: e.description
+        default: error.localizedDescription
         }
     }
 
-    /// Fallback for types the direct write didn't change: the macOS API, which asks the user.
-    func askMacOS(_ failures: [Verification]) {
-        Task {
-            for v in failures {
-                guard case .contentType(let uti) = v.key, v.key != Desired.noExtensionKey,
-                    let type = UTType(uti), let app = app(for: v.expected)
-                else { continue }
-                do {
-                    try await NSWorkspace.shared.setDefaultApplication(at: app.url, toOpen: type)
-                } catch {
-                    alert = "macOS didn't change \(TypeResolver.label(for: v.key)): \(error.localizedDescription)"
-                }
-            }
-            try? await Task.sleep(for: .seconds(1))
-            flow = nil
-            refresh()
-        }
-    }
-
-    func beginUndo() {
-        do {
-            guard let preview = try engine.undoPreview() else {
-                alert = "There's nothing to undo."
-                return
-            }
-            stage = .undoReview(preview)
-            flow = .changes
-        } catch {
-            alert = "\(error)"
-        }
-    }
-
-    func confirmUndo() {
-        stage = .working
-        progress = "Starting…"
-        let engine = engine
-        Task {
-            do {
-                let report = try await Task.detached {
-                    try engine.undo { message in
-                        Task { @MainActor [weak self] in self?.progress = message }
-                    }
-                }.value
-                loadConfig()
-                stage = .undone(report)
-            } catch {
-                stage = .failed("\(error)")
-            }
-            refresh()
-        }
-    }
-
-    func closeFlow() { flow = nil }
-
-    // MARK: Finder icons
-
-    /// Finder caches file icons, so they can keep showing the previous app's icon after a change.
-    /// Relaunching Finder redraws them. Only runs after the user confirms.
-    func refreshFinderIcons() {
-        let alert = NSAlert()
-        alert.messageText = "Refresh File Icons?"
-        alert.informativeText = "macOS keeps old file icons cached after the default app changes. FileRouter will restart your icon service and relaunch Finder. Your Finder windows will close and reopen. Nothing else is affected.\n\nPart of the cache belongs to the system and only clears when you log out or restart. If icons still look old, that's the reason; the files still open in the right app."
-        alert.addButton(withTitle: "Relaunch Finder")
-        alert.addButton(withTitle: "Cancel")
-        alert.icon = NSWorkspace.shared.icon(forFile: "/System/Library/CoreServices/Finder.app")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        // The per-user icon agent first (launchd restarts it; the system copy is left alone),
-        // then Finder, so Finder asks the fresh agent for icons.
-        func killall(_ name: String) throws {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-            p.arguments = ["-u", NSUserName(), name]
-            p.standardError = FileHandle.nullDevice
-            try p.run()
-            p.waitUntilExit()
-        }
-        do {
-            try killall("iconservicesagent")
-            Thread.sleep(forTimeInterval: 0.5)
-            try killall("Finder")
-        } catch {
-            self.alert = "Couldn't relaunch Finder: \(error.localizedDescription)"
-            return
-        }
-        // macOS restarts Finder by itself; make sure it's back in case it didn't.
-        Task {
-            try? await Task.sleep(for: .seconds(2))
-            if NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").isEmpty {
-                let finder = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
-                _ = try? await NSWorkspace.shared.openApplication(at: finder, configuration: .init())
-            }
-        }
-    }
-
-    // MARK: Files
-
-    func revealSettingsFile() {
-        let file = engine.paths.configFile
-        if FileManager.default.fileExists(atPath: file.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([file])
+    /// SwiftUI alerts may not appear over an open sheet, so use an AppKit alert then (audit M16).
+    func report(_ message: String) {
+        if flow == nil {
+            alert = message
         } else {
-            alert = "There's no settings file yet. It's created the first time you apply changes."
+            let a = NSAlert()
+            a.messageText = "FileRouter"
+            a.informativeText = message
+            a.addButton(withTitle: "OK")
+            a.runModal()
         }
     }
 
-    func revealSnapshots() {
-        let dir = engine.paths.snapshotsDirectory
-        if FileManager.default.fileExists(atPath: dir.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([dir])
-        } else {
-            alert = "No snapshots yet. One is saved before every change."
-        }
-    }
-}
-
-@MainActor
-final class IconCache {
-    private var apps: [String: NSImage] = [:]
-    private var menuApps: [String: NSImage] = [:]
-    private var files: [String: NSImage] = [:]
-
-    func app(_ ref: AppRef) -> NSImage {
-        if let i = apps[ref.id] { return i }
-        let i = NSWorkspace.shared.icon(forFile: ref.url.path)
-        apps[ref.id] = i
-        return i
-    }
-
-    /// Menus draw images at their own size, so give them a 16 pt copy.
-    func menuIcon(_ ref: AppRef) -> NSImage {
-        if let i = menuApps[ref.id] { return i }
-        let i = (app(ref).copy() as? NSImage) ?? NSImage()
-        i.size = NSSize(width: 16, height: 16)
-        menuApps[ref.id] = i
-        return i
-    }
-
-    /// The icon Finder shows for a file with this extension, drawn once into a bitmap.
-    /// Some type icons come back blank (lazily loaded or missing artwork); those get a plain text icon.
-    func file(uti: String?, ext: String) -> NSImage {
-        let key = "ext:\(ext)|\(uti ?? "")"
-        if let i = files[key] { return i }
-        let type = uti.flatMap { UTType($0) } ?? (ext.isEmpty ? .data : UTType(filenameExtension: ext)) ?? .data
-        var candidates: [NSImage] = []
-        if let probe = try? Probes.url(for: ext) { candidates.append(NSWorkspace.shared.icon(forFile: probe.path)) }
-        candidates.append(NSWorkspace.shared.icon(for: type))
-        candidates.append(NSWorkspace.shared.icon(for: type.conforms(to: .text) ? .plainText : .data))
-        let image = candidates.lazy.compactMap { Self.rendered($0) }.first ?? candidates.last!
-        files[key] = image
-        return image
-    }
-
-    /// Draws `image` at 64 px and returns the bitmap, or nil if almost nothing was drawn.
-    private static func rendered(_ image: NSImage) -> NSImage? {
-        let px = 64
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4,
-            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
-        else { return nil }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        image.draw(in: NSRect(x: 0, y: 0, width: px, height: px))
-        NSGraphicsContext.restoreGraphicsState()
-
-        var visible = 0
-        for y in stride(from: 0, to: px, by: 2) {
-            for x in stride(from: 0, to: px, by: 2) where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.1 {
-                visible += 1
-            }
-        }
-        guard visible > (px / 2) * (px / 2) / 10 else { return nil }  // under 10% covered: treat as blank
-        let out = NSImage(size: NSSize(width: 32, height: 32))
-        out.addRepresentation(rep)
-        return out
-    }
 }

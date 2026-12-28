@@ -23,7 +23,12 @@ public enum Resolvers {
         urls.map(LaunchServicesControl.defaultAppBundleID(forFile:))
     }
 
+    /// Longest a child query may take before FileRouter stops waiting.
+    public static let childTimeout: Double = 10
+
     /// Asks in a fresh `filerouter resolve` process, so nothing cached here can hide an lsd restart.
+    /// If the child can't start, hangs past the time limit or fails, the answer comes from this
+    /// process instead, so a stuck child never looks like "no app".
     public static func child(executable: URL) -> AppResolver {
         { urls in
             guard !urls.isEmpty else { return [] }
@@ -33,9 +38,24 @@ public enum Resolvers {
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = FileHandle.nullDevice
+            let done = DispatchSemaphore(value: 0)
+            p.terminationHandler = { _ in done.signal() }
             guard (try? p.run()) != nil else { return inProcess(urls) }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
+            // Read while it runs, so a large answer can't fill the pipe and block the child.
+            let reader = DispatchQueue(label: "filerouter.resolve")
+            nonisolated(unsafe) var data = Data()
+            let readDone = DispatchSemaphore(value: 0)
+            reader.async {
+                data = pipe.fileHandleForReading.readDataToEndOfFile()
+                readDone.signal()
+            }
+            if done.wait(timeout: .now() + childTimeout) == .timedOut {
+                p.terminate()
+                return inProcess(urls)
+            }
+            guard readDone.wait(timeout: .now() + 2) == .success, p.terminationStatus == 0 else {
+                return inProcess(urls)
+            }
             let lines = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
             return urls.indices.map { i in
                 guard i < lines.count else { return nil }

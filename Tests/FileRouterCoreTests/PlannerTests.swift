@@ -76,7 +76,9 @@ private let base = [scheme, css, typeEntry("public.png", "com.apple.preview")]
             .fileExtension("tf"): "dev.zed.zed",
         ])
         let next = try Planner.applying(changes, to: base)
-        let back = try Planner.applying(changes.map(\.inverse), to: next)
+        let undo = Undo.plan(reverting: changes, current: next)
+        #expect(undo.conflicts.isEmpty)
+        let back = try Planner.applying(undo.changes, to: next)
         #expect(back == base)  // raw extras (modification date) come back too
     }
 }
@@ -105,7 +107,7 @@ private let base = [scheme, css, typeEntry("public.png", "com.apple.preview")]
         let changes = Planner.plan(current: base, desired: [.fileExtension("tf"): "dev.zed.zed"])
         let undo = Undo.plan(reverting: changes, current: base)
         #expect(undo.changes.isEmpty && undo.conflicts.isEmpty)
-        #expect(undo.alreadyReverted == [.fileExtension("tf")])
+        #expect(undo.changes.isEmpty)
     }
 }
 

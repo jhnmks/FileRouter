@@ -8,7 +8,7 @@ macOS won't let you choose an app for files like `LICENSE`, `Makefile` or `.zshr
 
 ## Features
 
-- **21 categories in 5 sections:** Text & Code, Documents (PDF, Word, Spreadsheets, Presentations, E-books), Media (Images, Video, Audio, Camera RAW, Subtitles), Design (Fonts, 3D & Design), Archives & Installers.
+- **20 categories (191 extensions) in 5 sections:** Text & Code, Documents (PDF, Word, Spreadsheets, Presentations, E-books), Media (Images, Video, Audio, Camera RAW, Subtitles), Design (Fonts, 3D & Design), Archives & Installers.
 - **Per-extension control:** follow the category, use its own app, or **Not Set** to leave it to macOS. You can also add extensions that aren't listed.
 - **Extensions no app declares** (`.tf`, `.toml`, `.env`, `.zig`…) are set by extension.
 - **Files without an extension** go to FileRouter Helper. It sends text files to your chosen app, shows binary files in Finder, then quits. It never runs in the background.
@@ -16,7 +16,7 @@ macOS won't let you choose an app for files like `LICENSE`, `Makefile` or `.zshr
 - **Status at a glance:** what opens each category now, and a warning with a Fix button when another app has taken a type over.
 - **Safe undo:** a snapshot before every change. Undo reverses only what FileRouter changed, and never overwrites changes made by other apps.
 - **Never touched:** your web browser and web pages, apps, installers and disk images (shown read-only).
-- **Command-line tool:** `filerouter status | plan | apply | undo | why <file>`.
+- **Command-line tool** inside the app, at `/Applications/FileRouter.app/Contents/Helpers/filerouter`: `status`, `plan`, `apply`, `undo`, `finish`, `why <file>`. Run it with `--help` for details.
 - No login items, no background process, no network access, no data collection.
 
 ## Requirements
@@ -26,7 +26,7 @@ macOS won't let you choose an app for files like `LICENSE`, `Makefile` or `.zshr
 
 ## Install
 
-1. Download `FileRouter-1.0.zip` from [Releases](../../releases) and unzip it.
+1. Download the latest `FileRouter-<version>.zip` from [Releases](../../releases) and unzip it.
 2. Move `FileRouter.app` to `/Applications`. Keep it there, because macOS remembers where the helper is.
 3. The app is signed ad hoc and **not notarized**, so macOS blocks it the first time. Open it once, click **Done**, then go to **System Settings › Privacy & Security** and click **Open Anyway** next to FileRouter. You don't need to turn off any security setting.
 
@@ -53,7 +53,7 @@ scripts/install.sh   # copies it to /Applications
 ## Known limitations
 
 - Finder may keep showing a file's old icon until you log out, even though it already opens in the new app.
-- Undo isn't yet run automatically when you delete the app. Before removing FileRouter, set categories back to **Not Set** and apply, or use **Undo**.
+- Deleting the app doesn't undo its settings by itself. Before removing FileRouter, choose **⋯ › Stop Managing All Types…** and apply: every type FileRouter manages goes back to how it was before FileRouter (types other apps changed since are left alone). One **Undo** only reverses the last apply.
 - `.ts` (TypeScript) isn't in any category, because macOS also uses it for MPEG video.
 
 ## Acknowledgements

@@ -12,8 +12,6 @@ public struct Change: Sendable, Hashable, Codable {
         self.before = before
         self.after = after
     }
-
-    public var inverse: Change { Change(key: key, before: after, after: before) }
 }
 
 public enum PlanError: Error, Equatable, CustomStringConvertible {
@@ -84,14 +82,12 @@ public enum Planner {
 
 public struct Conflict: Sendable, Hashable {
     public let key: HandlerKey
-    public let expected: [HandlerEntry]
     public let found: [HandlerEntry]
 }
 
 public struct UndoPlan: Sendable {
     public let changes: [Change]
     public let conflicts: [Conflict]
-    public let alreadyReverted: [HandlerKey]
 }
 
 public enum Undo {
@@ -99,18 +95,15 @@ public enum Undo {
     public static func plan(reverting applied: [Change], current: [HandlerEntry]) -> UndoPlan {
         var changes: [Change] = []
         var conflicts: [Conflict] = []
-        var reverted: [HandlerKey] = []
         for c in applied {
             let now = Planner.matches(c.key, in: current)
             if Planner.equivalent(now, c.after) {
                 changes.append(Change(key: c.key, before: now, after: c.before))
-            } else if Planner.equivalent(now, c.before) {
-                reverted.append(c.key)
-            } else {
-                conflicts.append(Conflict(key: c.key, expected: c.after, found: now))
+            } else if !Planner.equivalent(now, c.before) {
+                conflicts.append(Conflict(key: c.key, found: now))
             }
         }
-        return UndoPlan(changes: changes, conflicts: conflicts, alreadyReverted: reverted)
+        return UndoPlan(changes: changes, conflicts: conflicts)
     }
 }
 

@@ -20,7 +20,8 @@ public final class WriteLock {
 
     public init(paths: Paths = Paths()) throws {
         try FileManager.default.createDirectory(at: paths.stateDirectory, withIntermediateDirectories: true)
-        let fd = open(paths.lockFile.path, O_RDWR | O_CREAT, 0o644)
+        // O_CLOEXEC: child processes (the resolver) must not inherit the lock.
+        let fd = open(paths.lockFile.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
         guard fd >= 0 else { throw LockError.cannotOpen(errno: errno) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             close(fd)

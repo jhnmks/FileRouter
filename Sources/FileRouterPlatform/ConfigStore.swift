@@ -1,53 +1,160 @@
 import FileRouterCore
 import Foundation
 
+public enum ConfigError: Error, CustomStringConvertible, Equatable {
+    /// The file (or the link to it) exists but can't be read.
+    case unreadable(String)
+    /// The file was read but isn't a valid settings file.
+    case invalid(String)
+
+    public var description: String {
+        switch self {
+        case .unreadable(let why): "Your settings file can't be read: \(why)"
+        case .invalid(let why): "Your settings file has a mistake in it: \(why)"
+        }
+    }
+}
+
 public struct ConfigStore: Sendable {
     public let paths: Paths
 
     public init(paths: Paths = Paths()) { self.paths = paths }
 
-    /// Missing file means defaults. A malformed file throws, so callers can choose a safe behaviour.
+    /// Missing file means defaults. An unreadable or invalid file throws `ConfigError`, so callers
+    /// never mistake it for "no settings".
     public func load() throws -> RouterConfig {
-        guard let data = rawData() else { return RouterConfig() }
-        return try JSONDecoder().decode(RouterConfig.self, from: data)
+        guard let data = try readRaw() else { return RouterConfig() }
+        return try Self.decode(data)
     }
 
-    public func rawData() -> Data? {
-        try? Data(contentsOf: paths.configFile)
+    public static func decode(_ data: Data) throws -> RouterConfig {
+        let config: RouterConfig
+        do {
+            config = try JSONDecoder().decode(RouterConfig.self, from: data)
+        } catch let DecodingError.dataCorrupted(context) {
+            throw ConfigError.invalid(context.underlyingError?.localizedDescription ?? context.debugDescription)
+        } catch let DecodingError.typeMismatch(_, context), let DecodingError.valueNotFound(_, context) {
+            throw ConfigError.invalid(Self.describe(context))
+        } catch let DecodingError.keyNotFound(key, _) {
+            throw ConfigError.invalid("missing \"\(key.stringValue)\"")
+        } catch {
+            throw ConfigError.invalid(error.localizedDescription)
+        }
+        // A newer FileRouter may mean something different by the same keys: don't guess.
+        guard config.version <= RouterConfig.currentVersion else {
+            throw ConfigError.invalid("it was written by a newer FileRouter (format \(config.version)). Update FileRouter.")
+        }
+        return config
     }
 
-    /// Writes our fields and keeps any keys we don't know, so newer versions don't lose settings.
-    public func save(_ config: RouterConfig) throws {
+    private static func describe(_ context: DecodingError.Context) -> String {
+        let path = context.codingPath.map(\.stringValue).joined(separator: ".")
+        return path.isEmpty ? context.debugDescription : "\"\(path)\": \(context.debugDescription)"
+    }
+
+    /// The file's bytes. nil only when there is no file and no link at that path.
+    /// Any other problem (permissions, a folder, a link to a missing file, a file not downloaded) throws.
+    public func readRaw() throws -> Data? {
+        let url = paths.configFile
+        let isLink = (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+        do {
+            return try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile && !isLink {
+            return nil
+        } catch {
+            if isLink { throw ConfigError.unreadable("it's a link to a file that can't be reached.") }
+            throw ConfigError.unreadable(error.localizedDescription)
+        }
+    }
+
+    /// Where writes go: the link's target, so a config kept in a dotfiles folder stays linked.
+    var writeTarget: URL {
+        let url = paths.configFile
+        guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) else { return url }
+        return URL(fileURLWithPath: dest, relativeTo: url.deletingLastPathComponent()).standardizedFileURL
+    }
+
+    /// The bytes `save(config)` would write. Keeps keys we don't know, so newer versions don't lose
+    /// settings. Refuses to replace a file it can't read or parse.
+    public func encoded(_ config: RouterConfig) throws -> Data {
+        try Self.encoded(config, merging: readRaw())
+    }
+
+    /// `existing` is the current file's bytes (nil: no file). Pure, so it can run from cached data.
+    public static func encoded(_ config: RouterConfig, merging existing: Data?) throws -> Data {
         var root: [String: Any] = [:]
-        if let data = rawData(), let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let data = existing {
+            guard let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw ConfigError.invalid("it isn't a JSON object, so FileRouter won't overwrite it.")
+            }
             root = existing
         }
         let ours = try JSONSerialization.jsonObject(with: JSONEncoder().encode(config)) as? [String: Any] ?? [:]
         root.merge(ours) { _, new in new }
-        let data = try JSONSerialization.data(
+        if config.editor == nil { root["editor"] = nil }
+        return try JSONSerialization.data(
             withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try FileManager.default.createDirectory(
-            at: paths.configFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: paths.configFile, options: .atomic)
+    }
+
+    public func save(_ config: RouterConfig) throws {
+        try write(encoded(config))
+    }
+
+    /// Writes exact bytes to the file (or its link target), creating the folder if needed.
+    public func write(_ data: Data) throws {
+        let target = writeTarget
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: target, options: .atomic)
     }
 
     /// Puts back exact bytes, or removes the file if there was none.
     public func restore(_ data: Data?) throws {
         if let data {
-            try data.write(to: paths.configFile, options: .atomic)
-        } else if FileManager.default.fileExists(atPath: paths.configFile.path) {
-            try FileManager.default.removeItem(at: paths.configFile)
+            try write(data)
+        } else if (try? readRaw()) != nil {
+            try FileManager.default.removeItem(at: writeTarget)
         }
+    }
+
+    private func backupURL() throws -> URL {
+        let dir = paths.configBackupsDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stamp = Date().formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false))
+            .replacingOccurrences(of: ":", with: "-")
+        var url = dir.appending(path: "config-\(stamp).json")
+        var n = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = dir.appending(path: "config-\(stamp)-\(n).json")
+            n += 1
+        }
+        return url
+    }
+
+    /// Saves `data` (the current file's bytes) as a backup and returns where.
+    public func backupCopy(_ data: Data) throws -> URL {
+        let dest = try backupURL()
+        try data.write(to: dest, options: .atomic)
+        return dest
+    }
+
+    /// "Start Over": moves an unreadable or broken file into the backups folder and returns where.
+    public func backupAndRemove() throws -> URL {
+        let dest = try backupURL()
+        try FileManager.default.copyItem(at: writeTarget, to: dest)
+        try FileManager.default.removeItem(at: writeTarget)
+        return dest
     }
 }
 
 public enum FileHead {
-    /// The first `limit` bytes of a file, or nil if it can't be read.
-    public static func read(_ url: URL, limit: Int = Sniffer.defaultLimit) -> Data? {
+    /// The first bytes of a regular file, or nil if it can't be read. Pipes, devices and sockets
+    /// are never opened: reading them could block forever.
+    public static func read(_ url: URL) -> Data? {
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         do {
-            return try handle.read(upToCount: limit) ?? Data()  // nil means EOF: an empty file
+            return try handle.read(upToCount: Sniffer.defaultLimit) ?? Data()  // nil means EOF: an empty file
         } catch {
             return nil
         }

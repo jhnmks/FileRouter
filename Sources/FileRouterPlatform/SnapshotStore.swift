@@ -4,7 +4,6 @@ import Foundation
 public struct Snapshot: Sendable {
     public let id: String
     public let createdAt: Date
-    public let osVersion: String
     public let note: String
     public let entries: [HandlerEntry]
 }
@@ -33,13 +32,19 @@ public struct SnapshotStore: Sendable {
     public init(paths: Paths = Paths()) { self.paths = paths }
 
     @discardableResult
-    public func save(_ entries: [HandlerEntry], note: String) throws -> Snapshot {
+    public func save(_ entries: [HandlerEntry], note: String, createInitial: Bool = true) throws -> Snapshot {
         let fm = FileManager.default
         try fm.createDirectory(at: paths.snapshotsDirectory, withIntermediateDirectories: true)
 
         // The first snapshot ever is also kept as "initial" and never overwritten.
-        if !fm.fileExists(atPath: url(for: Self.initialID).path) {
-            try write(entries, id: Self.initialID, note: "first state seen by FileRouter")
+        // A new "initial" that fails its read-back check is removed, so it can't be trusted later.
+        if createInitial, !fm.fileExists(atPath: url(for: Self.initialID).path) {
+            do {
+                try write(entries, id: Self.initialID, note: "first state seen by FileRouter")
+            } catch {
+                try? fm.removeItem(at: url(for: Self.initialID))
+                throw error
+            }
         }
 
         var id = Self.timestamp(Date())
@@ -63,7 +68,6 @@ public struct SnapshotStore: Sendable {
         else { throw SnapshotError.malformed(id: id) }
         return Snapshot(
             id: id, createdAt: created,
-            osVersion: root["osVersion"] as? String ?? "?",
             note: root["note"] as? String ?? "",
             entries: try LSHandlersCodec.decode(handlers: handlers))
     }
@@ -107,7 +111,9 @@ public struct SnapshotStore: Sendable {
     private static func timestamp(_ date: Date) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd'T'HH-mm-ss"
+        // UTC, so a clock or time-zone change can't make an old snapshot look new (or the reverse).
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyy-MM-dd'T'HH-mm-ss'Z'"
         return f.string(from: date)
     }
 }

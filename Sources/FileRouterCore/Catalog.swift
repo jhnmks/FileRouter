@@ -139,11 +139,18 @@ public enum Catalog {
 
     ]
 
-    private static let browserTypes: Set<String> = ["html", "htm", "xhtml", "shtml", "webloc", "url"]
-    private static let runnableTypes: Set<String> = [
-        "app", "command", "tool", "workflow", "pkg", "mpkg", "dmg", "iso", "img", "sparseimage", "terminal",
-        "scpt", "applescript", "action", "prefpane", "kext", "appex",
+    // Extension lists catch types macOS doesn't know on this Mac (dyn.*). Known types are also
+    // checked by what they are (TypeGuard in FileRouterPlatform), because many extensions can
+    // lead to one type.
+    private static let browserTypes: Set<String> = [
+        "html", "htm", "shtml", "shtm", "xhtml", "xht", "xhtm", "webloc", "url", "inetloc", "fileloc",
     ]
+    private static let runnableTypes: Set<String> = [
+        "app", "command", "tool", "workflow", "pkg", "mpkg", "dmg", "iso", "img", "sparseimage", "sparsebundle",
+        "cdr", "terminal", "scpt", "scptd", "applescript", "action", "prefpane", "kext", "appex", "saver", "jar",
+        "mobileconfig", "dylib", "exe", "msi", "bundle", "plugin", "framework",
+    ]
+
 
     /// Extensions FileRouter never touches, with the reason shown to the user.
     public static func forbiddenReason(_ ext: String) -> String? {
@@ -164,11 +171,10 @@ public enum Catalog {
 
     /// Validates an extension the user wants to add.
     public static func check(_ raw: String, config: RouterConfig) -> ExtensionCheck {
-        var ext = raw.trimmingCharacters(in: .whitespaces).lowercased()
-        while ext.hasPrefix(".") { ext.removeFirst() }
-        if ext.isEmpty { return .empty }
-        let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789-_+")
-        guard ext.count <= 32, ext.allSatisfy(allowed.contains), ext.first != "-" else { return .invalid }
+        var trimmed = raw.trimmingCharacters(in: .whitespaces)
+        while trimmed.hasPrefix(".") { trimmed.removeFirst() }
+        if trimmed.isEmpty { return .empty }
+        guard let ext = RouterConfig.normalizeExtension(trimmed) else { return .invalid }
         if let reason = forbiddenReason(ext) { return .forbidden(reason) }
         for g in groups where config.extensions(of: g).contains(ext) {
             return .alreadyListed(groupTitle: g.title)

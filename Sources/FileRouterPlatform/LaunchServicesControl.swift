@@ -15,16 +15,19 @@ public enum LSDError: Error, CustomStringConvertible {
 public enum LaunchServicesControl {
     /// lsd reads handler preferences only at startup; launchd restarts it right away.
     /// Call once per batch.
-    public static func restartLSD(settle: Duration = .seconds(2)) throws {
+    /// killall exits 1 when no lsd is running; launchd then starts a fresh one that reads the new
+    /// settings anyway, so that counts as success.
+    public static func restartLSD() throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
         process.arguments = ["lsd"]
+        process.standardError = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
+        guard process.terminationStatus == 0 || process.terminationStatus == 1 else {
             throw LSDError.killallFailed(process.terminationStatus)
         }
-        Thread.sleep(forTimeInterval: settle.seconds)
+        Thread.sleep(forTimeInterval: 2)
     }
 
     /// The app a double-click would use for this file, as a lowercased bundle ID.
@@ -49,12 +52,5 @@ public enum LaunchServicesControl {
         return FileTypeInfo(
             contentType: type?.identifier, supertypes: supers,
             defaultApp: defaultAppBundleID(forFile: url))
-    }
-}
-
-extension Duration {
-    var seconds: Double {
-        let c = components
-        return Double(c.seconds) + Double(c.attoseconds) / 1e18
     }
 }

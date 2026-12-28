@@ -5,18 +5,20 @@ public enum BinaryAction: String, Sendable, Codable, CaseIterable {
     case reveal
     /// Open in the same app as text files.
     case editor
-    /// Open in the app that handled files without an extension before FileRouter (TextEdit).
+    /// Open in TextEdit. (Stored as "original" for older settings files.)
     case original
 }
 
 /// `~/.config/filerouter/config.json`: what the user wants. Every field is optional in the file.
 public struct RouterConfig: Sendable, Equatable {
-    public static let defaultEditor = "dev.zed.Zed"
     public static let fallbackEditor = "com.apple.TextEdit"
+    /// The settings file format this version reads and writes.
+    public static let currentVersion = 1
 
     public var version: Int
-    /// Editor for files without an extension when that group has no app set (kept for older files).
-    public var editor: String
+    /// Editor for files without an extension when that category has no app (kept for older files).
+    /// nil: whatever macOS opens plain text with (owner decision D4).
+    public var editor: String?
     public var binaryAction: BinaryAction
     /// Group ID -> bundle ID. A missing group is not managed: macOS decides.
     public var groups: [String: String]
@@ -28,7 +30,7 @@ public struct RouterConfig: Sendable, Equatable {
     public var excluded: Set<String>
 
     public init(
-        version: Int = 1, editor: String = defaultEditor, binaryAction: BinaryAction = .reveal,
+        version: Int = 1, editor: String? = nil, binaryAction: BinaryAction = .reveal,
         groups: [String: String] = [:], overrides: [String: String] = [:], custom: [String: [String]] = [:],
         excluded: Set<String> = []
     ) {
@@ -41,13 +43,71 @@ public struct RouterConfig: Sendable, Equatable {
         self.excluded = excluded
     }
 
-    /// Where the helper sends text files.
-    public var helperEditor: String { groups[Catalog.noExtensionID] ?? editor }
+    /// Where the helper sends text files. nil: macOS's default app for plain text.
+    public var helperEditor: String? { groups[Catalog.noExtensionID] ?? editor }
 
     /// Built-in extensions of a group plus the ones the user added, without duplicates.
     public func extensions(of group: TypeGroup) -> [String] {
         var seen = Set<String>()
         return (group.extensions + (custom[group.id] ?? [])).filter { seen.insert($0).inserted }
+    }
+
+    /// Lowercase, no leading dots, letters/digits/-/_/+ only, at most 32 characters. nil if invalid.
+    public static func normalizeExtension(_ raw: String) -> String? {
+        var ext = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        while ext.hasPrefix(".") { ext.removeFirst() }
+        let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789-_+")
+        guard !ext.isEmpty, ext.count <= 32, ext.allSatisfy(allowed.contains), ext.first != "-" else { return nil }
+        return ext
+    }
+
+    /// The config with every extension lowercased and validated, and unknown categories dropped.
+    /// A hand-edited file can't get past the checks with uppercase or empty names.
+    public func normalized() -> (config: RouterConfig, issues: [String]) {
+        var issues: [String] = []
+        var out = self
+        let known = Set(Catalog.groups.map(\.id))
+        let readOnlyExts = Set(Catalog.groups.filter(\.isReadOnly).flatMap(\.extensions))
+        func ext(_ raw: String, _ context: String) -> String? {
+            guard let e = Self.normalizeExtension(raw) else {
+                issues.append("Ignored \(context) \"\(raw)\": not a valid extension.")
+                return nil
+            }
+            if readOnlyExts.contains(e) {
+                issues.append("Ignored \(context) .\(e): FileRouter doesn't change disk images or installers.")
+                return nil
+            }
+            return e
+        }
+        out.groups = [:]
+        for (id, app) in groups {
+            let key = id.lowercased()
+            guard known.contains(key), Catalog.group(key)?.isReadOnly == false else {
+                issues.append("Ignored unknown or view-only category \"\(id)\".")
+                continue
+            }
+            guard !app.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            out.groups[key] = app
+        }
+        out.overrides = [:]
+        for (raw, app) in overrides.sorted(by: { $0.key < $1.key }) {
+            if let e = ext(raw, "extension setting"), !app.trimmingCharacters(in: .whitespaces).isEmpty {
+                out.overrides[e] = app
+            }
+        }
+        out.excluded = Set(excluded.compactMap { ext($0, "Not Set extension") })
+        out.custom = [:]
+        for (id, list) in custom {
+            let key = id.lowercased()
+            guard known.contains(key), Catalog.group(key)?.isReadOnly == false, key != Catalog.noExtensionID else {
+                issues.append("Ignored extensions added to unknown or view-only category \"\(id)\".")
+                continue
+            }
+            var seen = Set<String>()
+            let exts = list.compactMap { ext($0, "added extension") }.filter { seen.insert($0).inserted }
+            if !exts.isEmpty { out.custom[key] = exts }
+        }
+        return (out, issues)
     }
 }
 
@@ -58,7 +118,7 @@ extension RouterConfig: Codable {
         let c = try decoder.container(keyedBy: Keys.self)
         self.init(
             version: try c.decodeIfPresent(Int.self, forKey: .version) ?? 1,
-            editor: try c.decodeIfPresent(String.self, forKey: .editor) ?? Self.defaultEditor,
+            editor: try c.decodeIfPresent(String.self, forKey: .editor),
             binaryAction: try c.decodeIfPresent(BinaryAction.self, forKey: .binaryAction) ?? .reveal,
             groups: try c.decodeIfPresent([String: String].self, forKey: .groups) ?? [:],
             overrides: try c.decodeIfPresent([String: String].self, forKey: .overrides) ?? [:],
@@ -69,7 +129,7 @@ extension RouterConfig: Codable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
         try c.encode(version, forKey: .version)
-        try c.encode(editor, forKey: .editor)
+        try c.encodeIfPresent(editor, forKey: .editor)
         try c.encode(binaryAction, forKey: .binaryAction)
         try c.encode(groups, forKey: .groups)
         try c.encode(overrides, forKey: .overrides)

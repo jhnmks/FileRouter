@@ -44,6 +44,9 @@ struct MainView: View {
             .animation(.snappy(duration: 0.2), value: model.hasPendingWork)
         }
         .searchable(text: $model.search, placement: .sidebar, prompt: "Search extensions")
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.reloadConfigFromDisk()
+        }
         .toolbar { Toolbar() }
         .overlay {
             if model.isLoading && model.actual.isEmpty {
@@ -114,26 +117,31 @@ private struct SidebarRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
-            if !health.drift.isEmpty {
-                Text("\(health.drift.count)")
+            let attention = health.drift.count + health.missing.count
+            if attention > 0 {
+                Text("\(attention)")
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
                     .background(.orange, in: Capsule())
-                    .help("\(health.drift.count) don't open with the app you chose")
-            } else if !health.pending.isEmpty {
+                    .help("\(attention) need attention")
+                    .accessibilityLabel("\(attention) extension\(attention == 1 ? "" : "s") need\(attention == 1 ? "s" : "") attention")
+            } else if !health.pending.isEmpty || !health.releasing.isEmpty {
                 Circle()
                     .fill(.tint)
                     .frame(width: 7, height: 7)
                     .help("Changed, not applied yet")
+                    .accessibilityLabel("Changed, not applied yet")
             } else if item.group.isReadOnly {
                 Image(systemName: "lock.fill")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                    .accessibilityLabel("View only")
             }
         }
         .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -172,12 +180,28 @@ private struct CategoryDetail: View {
                 CategoryHeader(item: item)
             }
 
+            if let problem = model.configProblem {
+                ConfigProblemBanner(problem: problem)
+            } else if !model.configIssues.isEmpty {
+                Section {
+                    ForEach(model.configIssues, id: \.self) { issue in
+                        Label(issue, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Ignored in your settings file")
+                }
+            }
+
+            if !health.missing.isEmpty {
+                MissingAppBanner(item: item, extensions: health.missing)
+            }
             if !health.drift.isEmpty {
                 DriftBanner(item: item, extensions: health.drift)
             }
 
             Section {
                 OpenWithRow(item: item)
+                    .disabled(model.configProblem != nil)
                 if !model.actual.isEmpty {
                     LabeledContent("Opens now") {
                         UsageBadges(item: item)
@@ -185,7 +209,7 @@ private struct CategoryDetail: View {
                     }
                 }
             } footer: {
-                if !health.pending.isEmpty {
+                if !health.pending.isEmpty || !health.releasing.isEmpty {
                     Label("Changed. Click Review and Apply to make it take effect.", systemImage: "circle.fill")
                         .font(.caption)
                         .foregroundStyle(.tint)
@@ -226,6 +250,37 @@ private struct CategoryDetail: View {
     }
 }
 
+/// The settings file can't be read or has a mistake. FileRouter never replaces it with defaults.
+private struct ConfigProblemBanner: View {
+    @Environment(AppModel.self) private var model
+    let problem: String
+
+    var body: some View {
+        Section {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .font(.title2)
+                    .foregroundStyle(.red)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Your settings file needs attention").font(.headline)
+                    Text(problem).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text("Nothing can be applied until it's fixed. Your file types are unchanged.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Show File") { model.revealSettingsFile() }
+                        Button("Try Again") { model.retryConfig() }
+                        Button("Start Over…") { model.startOverConfig() }
+                    }
+                    .padding(.top, 4)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
 private struct CategoryHeader: View {
     let item: GroupItem
 
@@ -258,7 +313,8 @@ private struct OpenWithRow: View {
             } else {
                 AppPicker(
                     selection: Binding(get: { model.groupChoice(item.group) }, set: { model.setGroup(item.group, $0) }),
-                    options: model.options(for: item.id, selected: model.draft.groups[item.id]))
+                    options: model.options(for: item.id, selected: model.draft.groups[item.id]),
+                    accessibilityName: "App for \(item.group.title)")
             }
         } label: {
             VStack(alignment: .leading, spacing: 2) {
@@ -282,9 +338,15 @@ private struct DriftBanner: View {
     let extensions: [String]
 
     var body: some View {
-        let chosen = model.name(for: model.draft.groups[item.id] ?? extensions.first.flatMap { model.draft.overrides[$0] })
+        // Each extension's own choice: an extension with its own app may differ from the category.
+        let chosenApps = Set(extensions.compactMap { ext -> String? in
+            if case .drift(_, let chosen) = model.status(ext: ext) { return chosen.lowercased() }
+            return nil
+        })
+        let target = chosenApps.count == 1 ? model.name(for: chosenApps.first) : "the apps you chose"
         let list = extensions.map { $0.isEmpty ? "files without extension" : ".\($0)" }
         let shown = list.prefix(5).joined(separator: " ") + (list.count > 5 ? " +\(list.count - 5)" : "")
+        let canFix = model.fixable(extensions)
         Section {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -292,21 +354,57 @@ private struct DriftBanner: View {
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.group.isNoExtension
-                        ? "Files without an extension don't open in \(chosen)"
+                        ? "Files without an extension don't open in \(target)"
                         : (extensions.count == 1
-                            ? "1 extension doesn't open in \(chosen)"
-                            : "\(extensions.count) extensions don't open in \(chosen)"))
+                            ? "1 extension doesn't open in \(target)"
+                            : "\(extensions.count) extensions don't open in \(target)"))
                         .font(.headline)
                     if !item.group.isNoExtension {
                         Text(shown).font(.callout.monospaced()).foregroundStyle(.secondary)
                     }
-                    Text("Another app may have taken them over, or they need one more apply.")
+                    Text(canFix
+                        ? "Another app may have taken them over. Fix sets them back."
+                        : "FileRouter's setting is saved, but macOS isn't using it yet. Try Refresh in a moment, or log out and back in.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Fix…") { model.beginApply() }
-                    .help("Review the changes that set these back")
+                if canFix {
+                    Button("Fix…") { model.beginApply() }
+                        .help("Review the changes that set these back")
+                } else {
+                    Button("Refresh") { model.refresh() }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
+/// The chosen app isn't installed. FileRouter leaves these types alone until another app is chosen.
+private struct MissingAppBanner: View {
+    @Environment(AppModel.self) private var model
+    let item: GroupItem
+    let extensions: [String]
+
+    var body: some View {
+        let apps = Set(extensions.compactMap { ext -> String? in
+            if case .appMissing(let chosen) = model.status(ext: ext) { return chosen }
+            return nil
+        })
+        Section {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "questionmark.app.dashed")
+                    .font(.title2)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("App not installed: \(apps.sorted().joined(separator: ", "))").font(.headline)
+                    Text(extensions.map { ".\($0)" }.joined(separator: " "))
+                        .font(.callout.monospaced()).foregroundStyle(.secondary)
+                    Text("These are left as they are. Choose another app for them.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
             }
             .padding(.vertical, 4)
         }
@@ -370,9 +468,10 @@ private struct Toolbar: ToolbarContent {
                 Button("Show Settings File in Finder", systemImage: "doc.text") { model.revealSettingsFile() }
                 Button("Show Snapshots in Finder", systemImage: "clock.arrow.circlepath") { model.revealSnapshots() }
                 Divider()
-                Button("Refresh Finder Icons…", systemImage: "arrow.triangle.2.circlepath") { model.refreshFinderIcons() }
+                Button("Refresh File Icons…", systemImage: "arrow.triangle.2.circlepath") { model.refreshFinderIcons() }
                 Divider()
-                Button("Reset All to macOS Defaults…", systemImage: "arrow.counterclockwise") { model.resetAll() }
+                Button("Stop Managing All Types…", systemImage: "arrow.counterclockwise") { model.stopManagingAll() }
+                    .help("Every type FileRouter manages goes back to how it was before FileRouter. Types other apps changed since are left alone. You'll review it first.")
             } label: {
                 Label("More", systemImage: "ellipsis.circle")
             }
@@ -412,7 +511,9 @@ private struct FormatRow: View {
                 AppPicker(
                     selection: Binding(get: { model.formatChoice(format.ext) }, set: { model.setFormat(format.ext, $0) }),
                     options: model.options(for: group.id, selected: model.draft.overrides[format.ext]),
-                    inheritLabel: model.inheritLabel(for: group))
+                    inheritLabel: model.inheritLabel(for: group),
+                    accessibilityName: "App for .\(format.ext)")
+                .disabled(model.configProblem != nil)
             }
             if format.isCustom {
                 Button {
@@ -423,6 +524,7 @@ private struct FormatRow: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .help("Remove .\(format.ext) from this category")
+                .accessibilityLabel("Remove .\(format.ext)")
             }
         }
         .padding(.vertical, 2)
@@ -437,23 +539,35 @@ private struct FormatStatusLine: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            switch model.formatStatus(format, in: group) {
-            case .unmanaged(let now):
-                Text(now.map { "Opens in \(model.name(for: $0))" } ?? "No app opens it yet")
-                    .foregroundStyle(.secondary)
-            case .matches(let chosen):
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Text("Opens in \(model.name(for: chosen))").foregroundStyle(.secondary)
-            case .pending(let now, let chosen):
-                Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(.tint)
-                Text("Opens in \(now.map { model.name(for: $0) } ?? "no app") now")
-                    .foregroundStyle(.secondary)
-                Image(systemName: "arrow.right").foregroundStyle(.tertiary)
-                Text("\(model.name(for: chosen)) after you apply").foregroundStyle(.tint)
-            case .drift(let now, let chosen):
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                Text("Opens in \(now.map { model.name(for: $0) } ?? "no app"), not \(model.name(for: chosen))")
-                    .foregroundStyle(.orange)
+            if model.isLoading && model.actual.isEmpty {
+                Text("Checking…").foregroundStyle(.secondary)
+            } else {
+                switch model.status(ext: format.ext) {
+                case .unmanaged(let now):
+                    Text(now.map { "Opens in \(model.name(for: $0))" } ?? "No app opens it yet")
+                        .foregroundStyle(.secondary)
+                case .matches(let chosen):
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text("Opens in \(model.name(for: chosen))").foregroundStyle(.secondary)
+                case .pending(let now, let chosen):
+                    Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(.tint)
+                    Text("Opens in \(now.map { model.name(for: $0) } ?? "no app") now")
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "arrow.right").foregroundStyle(.tertiary)
+                    Text("\(model.name(for: chosen)) after you apply").foregroundStyle(.tint)
+                case .releasing(let now):
+                    Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(.tint)
+                    Text("Opens in \(now.map { model.name(for: $0) } ?? "no app") now").foregroundStyle(.secondary)
+                    Image(systemName: "arrow.right").foregroundStyle(.tertiary)
+                    Text("back to how it was before FileRouter after you apply").foregroundStyle(.tint)
+                case .drift(let now, let chosen):
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("Opens in \(now.map { model.name(for: $0) } ?? "no app"), not \(model.name(for: chosen))")
+                        .foregroundStyle(.orange)
+                case .appMissing(let chosen):
+                    Image(systemName: "questionmark.app.dashed").foregroundStyle(.orange)
+                    Text("\(chosen) isn't installed").foregroundStyle(.orange)
+                }
             }
             if let notes = model.formatNotes(format) {
                 Text("· \(notes)").foregroundStyle(.tertiary)
@@ -498,20 +612,24 @@ private struct FormatStatusLineNoExtension: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let group = Catalog.group(Catalog.noExtensionID)!
         LabeledContent {
-            switch model.status(ext: "", in: group) {
+            switch model.status(ext: "") {
             case .matches(let chosen):
                 Label("Opens in \(model.name(for: chosen))", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
             case .pending(_, let chosen):
                 Label("Opens in \(model.name(for: chosen)) after you apply", systemImage: "circle.fill")
                     .foregroundStyle(.tint)
+            case .releasing:
+                Label("Back to how it was before FileRouter after you apply", systemImage: "circle.fill")
+                    .foregroundStyle(.tint)
             case .drift(let now, _):
                 Label("Opens in \(now.map { model.name(for: $0) } ?? "no app")", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
             case .unmanaged(let now):
                 Text("Opens in \(now.map { model.name(for: $0) } ?? "no app")").foregroundStyle(.secondary)
+            case .appMissing(let chosen):
+                Label("\(chosen) isn't installed", systemImage: "questionmark.app.dashed").foregroundStyle(.orange)
             }
         } label: {
             VStack(alignment: .leading, spacing: 2) {
@@ -531,10 +649,16 @@ private struct HelperStatusLine: View {
     var body: some View {
         let (symbol, tint, text): (String, Color, String) = {
             if !model.helperIsBundled {
-                return ("exclamationmark.triangle.fill", .orange, "FileRouter Helper is missing. Run FileRouter from its app bundle.")
+                return ("exclamationmark.triangle.fill", .orange, "FileRouter Helper is missing. Reinstall FileRouter in your Applications folder.")
+            }
+            if let warning = model.locationWarning {
+                return ("exclamationmark.triangle.fill", .orange, warning)
             }
             if model.helperStatus?.isCurrent == true {
                 return ("checkmark.seal.fill", .green, "FileRouter Helper is ready.")
+            }
+            if model.draft.groups[Catalog.noExtensionID] == nil {
+                return ("info.circle", .secondary, "FileRouter Helper is only used once you choose an app above.")
             }
             return ("clock", .secondary, "FileRouter Helper will be registered when you apply. This adds about 12 seconds.")
         }()

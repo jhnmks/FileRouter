@@ -1,3 +1,4 @@
+import FileRouterCore
 import AppKit
 import Foundation
 import UniformTypeIdentifiers
@@ -25,7 +26,9 @@ public enum AppDirectory {
 
     /// Apps that can open these extensions, most widely supporting first. "" means plain text
     /// (what the helper forwards). TextEdit is always included.
-    public static func candidates(forExtensions exts: [String], limit: Int = 30) -> [AppRef] {
+    public static let maxCandidates = 30
+
+    public static func candidates(forExtensions exts: [String]) -> [AppRef] {
         let types = exts.compactMap { $0.isEmpty ? UTType.plainText : UTType(filenameExtension: $0) }
         var found: [String: (app: AppRef, count: Int)] = [:]
         for type in types {
@@ -40,8 +43,9 @@ public enum AppDirectory {
         var list = found.values.sorted {
             $0.count != $1.count ? $0.count > $1.count : $0.app.name.localizedCaseInsensitiveCompare($1.app.name) == .orderedAscending
         }.map(\.app)
-        list = Array(list.prefix(limit))
-        if !list.contains(where: { $0.id == "com.apple.textedit" }), let te = app(bundleID: "com.apple.TextEdit") {
+        list = Array(list.prefix(maxCandidates))
+        let textEdit = RouterConfig.fallbackEditor
+        if !list.contains(where: { $0.id == textEdit.lowercased() }), let te = app(bundleID: textEdit) {
             list.append(te)
         }
         return list

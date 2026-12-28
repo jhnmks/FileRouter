@@ -10,16 +10,27 @@ public struct DesiredState: Sendable, Equatable {
     public init() {}
 }
 
+/// The changes to reach a desired state, and the types left alone.
+public struct DesiredChanges: Sendable, Equatable {
+    public let changes: [Change]
+    /// Types FileRouter wanted to release, but another app changed them since. They're left as they
+    /// are and FileRouter stops managing them.
+    public let skippedReleases: [HandlerKey]
+}
+
 public enum Desired {
     public static let noExtensionKey = HandlerKey.type("public.data")
 
     /// Groups first (in catalog order), then per-extension overrides, which win.
     /// `keyFor` turns an extension into its key; nil skips it (unknown or forbidden).
     public static func build(
-        _ config: RouterConfig, helperBundleID: String, keyFor: (String) -> HandlerKey?
+        _ raw: RouterConfig, helperBundleID: String, keyFor: (String) -> HandlerKey?
     ) -> DesiredState {
+        let config = raw.normalized().config
         var state = DesiredState()
         func add(_ ext: String, _ key: HandlerKey, _ app: String, override: Bool) {
+            // Only the "files without an extension" category may produce public.data.
+            guard key != noExtensionKey || ext.isEmpty else { return }
             if override || state.handlers[key] == nil { state.handlers[key] = app }
             if !(state.extensions[key] ?? []).contains(ext) { state.extensions[key, default: []].append(ext) }
         }
@@ -42,20 +53,52 @@ public enum Desired {
     }
 
     /// Changes needed to reach `desired`.
-    /// - Keys FileRouter managed before but no longer wants go back to their entries in `initial`.
-    /// - A key with no entry that already opens with the wanted app is left alone.
+    /// - Wanted keys get one entry for the chosen app (always, so other apps can't take them over).
+    /// - Keys FileRouter manages but no longer wants go back to how they were just before FileRouter
+    ///   took them, but only if FileRouter's entry is still there. Otherwise they're left alone.
+    /// - `frozen` keys are left exactly as they are (for example: the chosen app isn't installed).
     public static func changes(
-        current: [HandlerEntry], desired: DesiredState, managedBefore: Set<HandlerKey>,
-        initial: [HandlerEntry], isAlreadyEffective: (HandlerKey, String) -> Bool
-    ) -> [Change] {
+        current: [HandlerEntry], desired: DesiredState, ownership: [HandlerKey: Ownership],
+        frozen: Set<HandlerKey> = []
+    ) -> DesiredChanges {
         var targets: [HandlerKey: [HandlerEntry]] = [:]
-        for (key, app) in desired.handlers {
-            if Planner.matches(key, in: current).isEmpty, isAlreadyEffective(key, app) { continue }
+        var skipped: [HandlerKey] = []
+        for (key, app) in desired.handlers where !frozen.contains(key) {
             targets[key] = [HandlerEntry.make(key, roleAll: app)]
         }
-        for key in managedBefore where desired.handlers[key] == nil {
-            targets[key] = Planner.matches(key, in: initial)
+        for (key, own) in ownership where desired.handlers[key] == nil && !frozen.contains(key) {
+            if Planner.equivalent(Planner.matches(key, in: current), own.written) {
+                targets[key] = own.original
+            } else {
+                skipped.append(key)
+            }
         }
-        return Planner.plan(current: current, targets: targets)
+        return DesiredChanges(changes: Planner.plan(current: current, targets: targets), skippedReleases: skipped.sorted())
+    }
+
+    /// Ownership after applying: new keys remember their entries from just before FileRouter took
+    /// them; released and skipped keys are dropped; frozen keys keep what they had.
+    public static func ownershipAfter(
+        _ before: [HandlerKey: Ownership], current: [HandlerEntry], desired: DesiredState,
+        frozen: Set<HandlerKey> = []
+    ) -> [HandlerKey: Ownership] {
+        var out: [HandlerKey: Ownership] = [:]
+        for (key, app) in desired.handlers {
+            if frozen.contains(key) {
+                if let own = before[key] { out[key] = own }
+                continue
+            }
+            let written = [HandlerEntry.make(key, roleAll: app)]
+            let exts = desired.extensions[key] ?? []
+            if var own = before[key] {
+                own.written = written
+                own.extensions = exts
+                out[key] = own
+            } else {
+                out[key] = Ownership(original: Planner.matches(key, in: current), written: written, extensions: exts)
+            }
+        }
+        for key in frozen where out[key] == nil { if let own = before[key] { out[key] = own } }
+        return out
     }
 }

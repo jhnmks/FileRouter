@@ -4,6 +4,8 @@ import Foundation
 public enum PlistValue: Sendable, Hashable {
     case string(String)
     case int(Int)
+    /// Unsigned values above Int.max, kept exactly.
+    case uint(UInt64)
     case real(Double)
     case bool(Bool)
     case date(Date)
@@ -21,8 +23,10 @@ public enum PlistValue: Sendable, Hashable {
                 self = .bool(n.boolValue)
             } else if CFNumberIsFloatType(n) {
                 self = .real(n.doubleValue)
+            } else if String(cString: n.objCType) == "Q", n.uint64Value > UInt64(Int.max) {
+                self = .uint(n.uint64Value)
             } else {
-                self = .int(n.intValue)
+                self = .int(n.int64Value.clamped)
             }
         case let d as Date:
             self = .date(d)
@@ -51,6 +55,7 @@ public enum PlistValue: Sendable, Hashable {
         switch self {
         case .string(let v): v
         case .int(let v): v
+        case .uint(let v): NSNumber(value: v)
         case .real(let v): v
         case .bool(let v): v
         case .date(let v): v
@@ -71,6 +76,7 @@ extension PlistValue: CustomStringConvertible {
         switch self {
         case .string(let v): "\"\(v)\""
         case .int(let v): "\(v)"
+        case .uint(let v): "\(v)"
         case .real(let v): "\(v)"
         case .bool(let v): "\(v)"
         case .date(let v): "\(v)"
@@ -83,7 +89,7 @@ extension PlistValue: CustomStringConvertible {
 }
 
 extension PlistValue: Codable {
-    private enum Tag: String, CodingKey { case string, int, real, bool, date, data, array, dict }
+    private enum Tag: String, CodingKey { case string, int, uint, real, bool, date, data, array, dict }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Tag.self)
@@ -94,9 +100,16 @@ extension PlistValue: Codable {
         switch tag {
         case .string: self = .string(try c.decode(String.self, forKey: tag))
         case .int: self = .int(try c.decode(Int.self, forKey: tag))
+        case .uint: self = .uint(try c.decode(UInt64.self, forKey: tag))
         case .real: self = .real(try c.decode(Double.self, forKey: tag))
         case .bool: self = .bool(try c.decode(Bool.self, forKey: tag))
-        case .date: self = .date(try c.decode(Date.self, forKey: tag))
+        case .date:
+            // Seconds since 2001 keep fractions exact; older records stored a date string.
+            if let seconds = try? c.decode(Double.self, forKey: tag) {
+                self = .date(Date(timeIntervalSinceReferenceDate: seconds))
+            } else {
+                self = .date(try c.decode(Date.self, forKey: tag))
+            }
         case .data: self = .data(try c.decode(Data.self, forKey: tag))
         case .array: self = .array(try c.decode([PlistValue].self, forKey: tag))
         case .dict: self = .dict(try c.decode([String: PlistValue].self, forKey: tag))
@@ -108,12 +121,17 @@ extension PlistValue: Codable {
         switch self {
         case .string(let v): try c.encode(v, forKey: .string)
         case .int(let v): try c.encode(v, forKey: .int)
+        case .uint(let v): try c.encode(v, forKey: .uint)
         case .real(let v): try c.encode(v, forKey: .real)
         case .bool(let v): try c.encode(v, forKey: .bool)
-        case .date(let v): try c.encode(v, forKey: .date)
+        case .date(let v): try c.encode(v.timeIntervalSinceReferenceDate, forKey: .date)
         case .data(let v): try c.encode(v, forKey: .data)
         case .array(let v): try c.encode(v, forKey: .array)
         case .dict(let v): try c.encode(v, forKey: .dict)
         }
     }
+}
+
+private extension Int64 {
+    var clamped: Int { Int(clamping: self) }
 }

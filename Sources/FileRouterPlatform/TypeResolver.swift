@@ -25,7 +25,9 @@ public enum TypeResolver {
     /// Extension -> key, or nil if FileRouter must not touch it.
     public static func key(for ext: String) -> HandlerKey? {
         if ext.isEmpty { return Desired.noExtensionKey }
-        if Catalog.forbiddenReason(ext) != nil { return nil }
+        guard let ext = RouterConfig.normalizeExtension(ext), TypeGuard.reason(forExtension: ext) == nil else {
+            return nil
+        }
         return resolve(ext)?.key
     }
 

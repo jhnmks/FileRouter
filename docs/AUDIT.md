@@ -11,7 +11,7 @@ Read first: `AGENTS.md` (how to build and the safety rules), `docs/MACOS-NOTES.m
 - **Never change the owner's file-type settings** without asking: no `filerouter apply`, `undo`, `restore` or `selftest`, and no Apply or Undo in the window. Read-only commands are fine: `filerouter status`, `list`, `plan`, `groups`, `why <file>`, `snapshots`.
 - **Never delete** the LaunchServices preferences domain, `~/Library/Application Support/FileRouter/` or `~/.config/filerouter/config.json`.
 - Build and test with Command Line Tools only (no Xcode):
-  - `scripts/test.sh`: unit tests (43 at v1.0)
+  - `scripts/test.sh`: unit tests
   - `scripts/build.sh`: debug build
   - `scripts/deploy.sh`: bundles `build/FileRouter.app`, installs to `/Applications`, relaunches. Run after app changes.
 - Each finding should say: file and line, what goes wrong, how likely it is, and a suggested fix. Separate **bugs** from **style**.
@@ -82,7 +82,7 @@ Files: `scripts/bundle.sh`, `scripts/install.sh`, `scripts/deploy.sh`, `Support/
 
 ## 6. Known weak spots (don't spend time rediscovering these)
 
-- Tests cover only the pure logic (`FileRouterCore`, 43 tests). The platform layer and the window have **no automated tests**.
+- Tests: pure logic (`FileRouterCore`) and the platform layer in a temporary-folder sandbox (`FileRouterPlatformTests`). The window has no automated tests.
 - The build uses SwiftPM's deprecated native build system (`--build-system native`); the default Swift Build backend fails without Xcode.
 - Not built yet:
   - An uninstall that restores every setting before the app is removed (safety rule 9).

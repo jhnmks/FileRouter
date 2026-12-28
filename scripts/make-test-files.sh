@@ -2,8 +2,19 @@
 # Creates the helper test files (docs/MACOS-NOTES.md section 5). Usage: scripts/make-test-files.sh [dir]
 set -eu
 D="${1:-/tmp/filerouter-tests}"
-rm -rf "$D"
+MARK=".filerouter-test-files"
+# Only ever delete a folder this script created (it leaves a marker file).
+if [ -e "$D" ]; then
+  if [ -f "$D/$MARK" ]; then
+    chmod -R u+rwX "$D" 2>/dev/null || true
+    rm -rf "$D"
+  else
+    echo "$D already exists and wasn't made by this script; choose another folder." >&2
+    exit 1
+  fi
+fi
 mkdir -p "$D/batch"
+: > "$D/$MARK"
 cd "$D"
 
 printf 'export PATH="$HOME/bin:$PATH"\nalias ll="ls -la"\n' > .zshrc
