@@ -1,6 +1,6 @@
 cask "filerouter" do
-  version "1.2"
-  sha256 "bc65ef0dd95b29231b3f0eb01cde4315df10dc76908ef5a7d758c91addd33a9c"
+  version "1.3"
+  sha256 "7158517a0c0bc56315ad49b6c674777966dbb4bd84704077e338402426cb5438"
 
   url "https://github.com/jhnmks/FileRouter/releases/download/v#{version}/FileRouter-#{version}.zip"
   name "FileRouter"
