@@ -10,12 +10,21 @@ struct HistorySheet: View {
         VStack(spacing: 0) {
             SheetHeader(
                 symbol: "clock.arrow.circlepath", tint: .accentColor, title: "History",
-                subtitle: "Every change FileRouter made, newest first. Click a change to see what it did. Undo Back to Here reverses that change and every newer one.")
+                subtitle: "FileRouter's last \(JournalStore.keep) changes, newest first. Undone changes stay in the list, crossed out. Click a change to see what it did. Undo Back to Here reverses that change and every newer one, together.")
             Divider()
             List {
                 Section("Changes") {
-                    if model.history.isEmpty {
-                        Text("No changes yet.").foregroundStyle(.secondary)
+                    // Review 2, L8: loading, failed and empty look different.
+                    switch model.historyState {
+                    case .loading:
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Reading the history…").foregroundStyle(.secondary)
+                        }
+                    case .failed(let message):
+                        Label(message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    case .loaded:
+                        if model.history.isEmpty { Text("No changes yet.").foregroundStyle(.secondary) }
                     }
                     ForEach(model.history) { record in
                         HistoryRow(record: record)
@@ -42,7 +51,8 @@ struct HistorySheet: View {
                 } header: {
                     Text("Snapshots")
                 } footer: {
-                    Text("A full copy of the settings, saved before each change. Restoring one overwrites everything since, including other apps' changes, so it's only offered on the command line: filerouter restore <id>.")
+                    // Review 2, L11: "initial" works differently.
+                    Text("A full copy of the settings, saved before each change; the last \(SnapshotStore.keep) are kept. Restoring one overwrites everything since, including other apps' changes, so it's only offered on the command line: filerouter restore <id>. \"filerouter restore initial\" is gentler: it only puts back the types FileRouter manages, leaves other apps' changes alone, and clears your choices.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -64,7 +74,6 @@ struct HistorySheet: View {
     }
 }
 
-/// One change; expand it to see each file type and choice it changed.
 extension HistorySheet {
     /// "Today at 14:43", "Yesterday at 23:10", "27 Dec 2026 at 11:34".
     static func when(_ date: Date?) -> String {
@@ -82,6 +91,7 @@ extension HistorySheet {
         case "before apply": "Before an apply"
         case "before undo": "Before an undo"
         case "before Ask macOS": "Before asking macOS"
+        case "before uninstall": "Before uninstalling"
         case "manual": "Saved by hand"
         case "selftest before": "Before the self-test"
         case "": "Snapshot"
@@ -92,6 +102,7 @@ extension HistorySheet {
     }
 }
 
+/// One change; expand it to see each file type and choice it changed.
 private struct HistoryRow: View {
     @Environment(AppModel.self) private var model
     let record: JournalRecord
@@ -118,7 +129,7 @@ private struct HistoryRow: View {
             Spacer()
             if !record.isUndone {
                 Button("Undo Back to Here…") { model.beginUndoBack(to: record) }
-                    .disabled(model.isBusy)
+                    .disabled(!model.canAct)
             }
         }
         .padding(.vertical, 2)

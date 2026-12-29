@@ -21,6 +21,19 @@ public struct DesiredChanges: Sendable, Equatable {
 public enum Desired {
     public static let noExtensionKey = HandlerKey.type("public.data")
 
+    /// The one answer to "where does FileRouter Helper send text files of these extensions?"
+    /// (review 2, B3): the Source Code app for .ts, the chosen editor for files without an
+    /// extension. nil: macOS's app for plain text.
+    public static func helperTarget(for exts: [String], in config: RouterConfig) -> String? {
+        if let route = exts.lazy.compactMap({ Catalog.smartRoutes[$0] }).first { return config.groups[route.textGroup] }
+        return config.helperEditor
+    }
+
+    /// The one "is this the helper?" check in Core, where the bundle ID is passed in (review 2, B11).
+    public static func isHelper(_ id: String?, _ helperBundleID: String) -> Bool {
+        id?.caseInsensitiveCompare(helperBundleID) == .orderedSame
+    }
+
     /// Groups first (in catalog order), then per-extension overrides, which win.
     /// `keyFor` turns an extension into its key; nil skips it (unknown or forbidden).
     public static func build(
@@ -32,7 +45,7 @@ public enum Desired {
             // Only the "files without an extension" category may produce public.data.
             guard key != noExtensionKey || ext.isEmpty else { return }
             // Only those files and smart extensions (.ts) may go to the helper.
-            if app.caseInsensitiveCompare(helperBundleID) == .orderedSame {
+            if isHelper(app, helperBundleID) {
                 guard ext.isEmpty || Catalog.smartRoutes[ext] != nil else { return }
             }
             if override || state.handlers[key] == nil { state.handlers[key] = app }

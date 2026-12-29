@@ -31,10 +31,7 @@ enum WriteCommands {
     /// took it over, unless another app changed it since. Clears your choices in the settings file.
     static func restoreInitial(yes: Bool) throws {
         let engine = ApplyCommands.engine()
-        var config = try ConfigStore().load()
-        config.groups = [:]
-        config.overrides = [:]
-        config.excluded = []
+        let config = Engine.releasingAll(try ConfigStore().load())
         let planned = try engine.plan(config)
         guard !planned.isEmpty else { return print("FileRouter manages nothing; nothing to restore") }
         print("every type FileRouter manages goes back to how it was before FileRouter.")

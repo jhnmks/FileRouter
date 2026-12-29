@@ -17,14 +17,14 @@ struct ChangesSheet: View {
             case .failed(let message): FailedView(message: message)
             case .recovery(let record): RecoveryView(record: record)
             case .asked(let results): AskedView(results: results)
-            case .uninstallReview: UninstallReviewView()
-            case .uninstalled(let message): UninstalledView(message: message)
+            case .uninstallReview(let plan, let rows): UninstallReviewView(plan: plan, rows: rows)
+            case .uninstalled(let message, let trashed): UninstalledView(message: message, trashed: trashed)
             }
         }
         // Fits inside the smallest window (820 x 560) but grows to show long lists.
         .frame(minWidth: 720, idealWidth: 960, maxWidth: 1200)
         .frame(minHeight: 480, idealHeight: 760, maxHeight: .infinity)
-        .interactiveDismissDisabled(isWorking)
+        .interactiveDismissDisabled(isWorking || model.isUninstalled)
     }
 
     private var isWorking: Bool {
@@ -150,7 +150,7 @@ private struct ReviewView: View {
             if model.changes.contains(where: { $0.viaHelper && $0.extensions.contains("ts") }) {
                 NoteRow(
                     symbol: "arrow.triangle.branch", tint: .teal,
-                    text: ".ts files go through FileRouter Helper, which checks each one: video opens in \(model.draft.groups["video"].map { model.name(for: $0) } ?? "macOS's video app"), TypeScript in \(model.name(for: model.draft.groups["code"])).")
+                    text: ".ts files go through FileRouter Helper, which checks each one: video opens in \(model.draft.groups["video"].map { model.name(for: $0) } ?? "macOS's video app"), TypeScript in \(model.name(for: model.draft.groups["code"])). FileRouter Helper is registered first if needed (about 12 seconds).")
             }
             if model.changes.contains(where: { !$0.warnings.isEmpty }) {
                 NoteRow(
@@ -253,7 +253,10 @@ private struct AppliedView: View {
         let failures = report.failures
         let fixable = failures.filter { Engine.canAskMacOS($0.key) && $0.expected != nil }
         VStack(spacing: 0) {
-            if report.changes.isEmpty {
+            if !report.helperSkipped.isEmpty && failures.isEmpty && report.commitExact {
+                SheetHeader(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Applied, Except Some Types",
+                    subtitle: "Everything else took effect. \(report.helperSkipped.map { TypeResolver.label(for: $0) }.joined(separator: ", ")) stayed as they were.")
+            } else if report.changes.isEmpty {
                 SheetHeader(symbol: "checkmark.circle.fill", tint: .green, title: "Settings Saved",
                     subtitle: "No file types needed to change.")
             } else if !report.commitExact {
@@ -273,11 +276,19 @@ private struct AppliedView: View {
                         Image(systemName: v.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
                             .foregroundStyle(v.ok ? .green : .red)
                             .accessibilityLabel(v.ok ? "Took effect" : "Didn't take effect")
-                        Text(v.ext.isEmpty ? "Files without extension" : "." + v.ext).font(.body.monospaced())
+                        Text(TypeResolver.label(ext: v.ext)).font(.body.monospaced())
                             .help(v.key.description)
                         Spacer()
-                        if v.ok {
-                            AppBadge(bundleID: v.key == Desired.noExtensionKey ? model.draft.helperEditor : v.expected)
+                        if v.isNote {
+                            // Back to how it was on disk; macOS picks another app (review 2, C1).
+                            Text("back to how it was; opens in").foregroundStyle(.secondary)
+                            AppBadge(bundleID: v.actual, placeholder: "No App")
+                                .help("The app it had before may have been deleted, so macOS chose this one.")
+                        } else if v.ok {
+                            // Through FileRouter Helper: the app files end up in (review 2, L7).
+                            AppBadge(
+                                bundleID: Identity.isHelper(v.expected) ? model.helperTarget(for: [v.ext]) : v.expected,
+                                placeholder: v.expected == nil ? "macOS Decides" : "macOS Default")
                         } else {
                             Text("still").foregroundStyle(.secondary)
                             AppBadge(bundleID: v.actual, placeholder: "No App")
@@ -287,6 +298,10 @@ private struct AppliedView: View {
                 .listStyle(.inset)
                 .frame(minHeight: 380, maxHeight: .infinity)
                 .layoutPriority(1)  // the list fills the sheet before the bottom spacer gets any room
+            }
+            if let problem = report.helperProblem {
+                NoteRow(symbol: "exclamationmark.triangle.fill", tint: .orange,
+                    text: "\(report.helperSkipped.map { TypeResolver.label(for: $0) }.joined(separator: ", ")) need FileRouter Helper, which couldn't be set up: \(problem) They stay as they were; apply again once that's fixed.")
             }
             if !fixable.isEmpty {
                 NoteRow(symbol: "questionmark.circle", tint: .accentColor,
@@ -410,7 +425,7 @@ private struct UndoRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(key == Desired.noExtensionKey ? "Files without extension" : TypeResolver.label(for: key))
+            Text(TypeResolver.label(for: key))
                 .font(.body.monospaced())
             Spacer()
             AppBadge(bundleID: from).foregroundStyle(.secondary)
@@ -427,14 +442,20 @@ private struct UndoneView: View {
     var body: some View {
         VStack(spacing: 0) {
             let failed = report.failures.count
+            let notes = Set(report.notes.map(\.key)).count
             SheetHeader(
                 symbol: failed == 0 && report.commitExact ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                 tint: failed == 0 && report.commitExact ? .green : .orange, title: "Undone",
                 subtitle: {
+                    // Review 2, L2: says how many changes were reversed.
+                    let what = report.records == 1 ? "The change is reversed." : "\(report.records) changes are reversed."
                     var parts = [report.conflicts.isEmpty
-                        ? "The last apply is reversed."
-                        : "\(report.reverted.count) put back. \(report.conflicts.count) left as is because another app changed them."]
-                    if failed > 0 { parts.append("\(failed) still open in the app FileRouter had set. Try Refresh in a moment.") }
+                        ? what
+                        : "\(report.reverted.count) type\(report.reverted.count == 1 ? "" : "s") put back. \(report.conflicts.count) left as is because another app changed them."]
+                    if notes > 0 {
+                        parts.append("macOS opens \(notes == 1 ? "one type" : "\(notes) types") in a different app than before, for example because that app was deleted.")
+                    }
+                    if failed > 0 { parts.append("\(failed) still open in the app FileRouter had set.") }
                     if !report.commitExact { parts.append("The settings file didn't read back exactly as written.") }
                     return parts.joined(separator: " ")
                 }())
@@ -497,11 +518,12 @@ private struct AskedView: View {
 
 private struct UninstallReviewView: View {
     @Environment(AppModel.self) private var model
+    let plan: ReleasePlan
+    let rows: [ChangeRow]
 
     var body: some View {
         @Bindable var model = model
-        let rows = model.uninstallRows
-        let skipped = model.uninstallPlan?.skippedReleases ?? []
+        let skipped = plan.skipped
         VStack(spacing: 0) {
             SheetHeader(
                 symbol: "trash.circle.fill", tint: .red, title: "Uninstall FileRouter",
@@ -516,7 +538,13 @@ private struct UninstallReviewView: View {
                             HStack(spacing: 10) {
                                 Image(nsImage: model.icons.file(uti: row.uti, ext: row.ext))
                                     .resizable().frame(width: 24, height: 24)
-                                Text(row.label).font(.body.monospaced()).lineLimit(2)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(row.label).font(.body.monospaced()).lineLimit(2)
+                                    if plan.isLeftover(row.key) {
+                                        Text("Still sent to FileRouter Helper, although FileRouter had lost track of it. Goes back to macOS's choice.")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
                                 Spacer()
                                 AppBadge(bundleID: row.from, placeholder: "No App").foregroundStyle(.secondary)
                                 Image(systemName: "arrow.right").foregroundStyle(.tertiary)
@@ -528,7 +556,7 @@ private struct UninstallReviewView: View {
                 if !skipped.isEmpty {
                     Section("Left as they are \u{00B7} another app changed these since") {
                         ForEach(skipped, id: \.self) { key in
-                            Text(TypeResolver.label(for: key)).font(.body.monospaced())
+                            Text(TypeResolver.label(for: key, extensions: plan.extensions(for: key))).font(.body.monospaced())
                         }
                     }
                 }
@@ -536,18 +564,20 @@ private struct UninstallReviewView: View {
             .listStyle(.inset)
             .frame(minHeight: 200, maxHeight: .infinity)
             .layoutPriority(1)
-            Toggle("Also delete my settings file and FileRouter's history", isOn: $model.uninstallDeletesData)
+            // Review 2, L5: says everything that goes.
+            Toggle("Also delete my settings file, FileRouter's history, snapshots and settings backups", isOn: $model.uninstallDeletesData)
                 .padding(.horizontal, 20)
                 .padding(.top, 10)
-                .help("Off: your choices stay in ~/.config/filerouter/config.json, so reinstalling shows them again.")
+                .help("Off: your choices stay in ~/.config/filerouter/config.json, so reinstalling shows them again. A settings file linked from a dotfiles folder is never deleted; only the link goes.")
+            // Review 2, L4: what really happens if something goes wrong.
             NoteRow(
                 symbol: "info.circle", tint: .secondary,
-                text: "If any type can't be put back, FileRouter stops and removes nothing.")
+                text: "A snapshot is saved first. If anything still opens with FileRouter Helper afterwards, FileRouter isn't removed and tells you why. Types already put back stay that way; Review and Apply sets them again.")
             SheetButtons {
+                // Review 2, L6: Return doesn't start a destructive action.
                 Button("Cancel") { model.closeFlow() }
                     .keyboardShortcut(.cancelAction)
-                Button("Uninstall", role: .destructive) { model.confirmUninstall() }
-                    .keyboardShortcut(.defaultAction)
+                Button("Uninstall", role: .destructive) { model.confirmUninstall(plan) }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
             }
@@ -557,10 +587,18 @@ private struct UninstallReviewView: View {
 
 private struct UninstalledView: View {
     let message: String
+    let trashed: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            SheetHeader(symbol: "checkmark.circle.fill", tint: .green, title: "FileRouter Is Uninstalled", subtitle: message)
+            // Review 2, L3: not "uninstalled" while the app is still there.
+            if trashed {
+                SheetHeader(symbol: "checkmark.circle.fill", tint: .green, title: "FileRouter Is Uninstalled", subtitle: message)
+            } else {
+                SheetHeader(
+                    symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Almost Done: Move FileRouter to the Trash",
+                    subtitle: message)
+            }
             SheetButtons {
                 Button("Quit") { NSApp.terminate(nil) }
                     .keyboardShortcut(.defaultAction)
@@ -591,6 +629,9 @@ private struct RecoveryView: View {
             .listStyle(.inset)
             .frame(minHeight: 300, maxHeight: .infinity)
             .layoutPriority(1)
+            if let notice = model.reviewNotice {
+                NoteRow(symbol: "exclamationmark.circle.fill", tint: .orange, text: notice)
+            }
             NoteRow(
                 symbol: "info.circle", tint: .secondary,
                 text: isUndo

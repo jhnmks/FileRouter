@@ -43,6 +43,10 @@ Labels:
 - **Read the preferences file from disk.** `lsd` writes it directly, so the `cfprefsd` cache can be stale; writing back a stale copy can erase new entries. **[Reported]** by OpenWithPanel; not seen on the owner's Mac.
 - **Finder caches file icons.** After a change the file opens in the new app, but its icon may stay old until logout. **[Tested]**
 - **The preference format is not documented by Apple** and may change in any macOS update.
+- **"Which app opens it now" can't decide whether putting a type back worked.** After an entry is removed or restored, macOS picks the app itself: another one if the original app was deleted, or the same app if that is macOS's own default. Decide success from the settings on disk (nothing may still name FileRouter Helper) and show the app only as a note. For an app the user just chose, the check still applies.
+- **macOS can know the helper in several copies of FileRouter** (a second download, a copy in Downloads, a disk image). Registering one copy takes the helper away from the other. Don't take it over just by being opened; ask, and after registering check that macOS really uses this copy. Copies in temporary places (`/tmp`, `/var/tmp`, `/var/folders`, the Trash, App Translocation, read-only disk images) must never be registered.
+- **Foundation drops `/private` when it resolves links**, so `/private/var/folders/…` comes back as `/var/folders/…` (and `/private/tmp` as `/tmp`). Compare paths with and without `/private`.
+- **`lsregister` can fail to start.** Check that the process started before waiting for it; calling `waitUntilExit()` on a process that never ran can crash.
 
 ## 4. Safety rules
 
@@ -56,7 +60,7 @@ Every change FileRouter makes must follow these.
 6. **Pass paths as URLs**, not through a shell command.
 7. **Be open about the dialogs.** A direct write skips the macOS "Use / Keep" question, so FileRouter's own review and Apply button replace it.
 8. **Do not tell users to turn off Gatekeeper** or other security settings. ("Open Anyway" for a single app is fine.)
-9. **Undo before uninstall.** Restore `public.data` before the helper is removed.
+9. **Undo before uninstall.** Restore `public.data` (and `.ts`) before the helper is removed. Uninstall works from the ownership list, never from the settings file, and fails if anything on disk still names the helper.
 
 ## 5. Test files for the helper
 
@@ -78,10 +82,21 @@ Every change FileRouter makes must follow these.
 
 Also worth testing: undo after a restart, moving the app to another folder, and a macOS update.
 
+**`.ts` files** (when Source Code has an app):
+
+| File | Expected |
+|---|---|
+| TypeScript `.ts` | Source Code app |
+| MPEG-TS video `.ts`, also one cut mid-packet | Video app, then the app that opened `.ts` before FileRouter, then macOS's movie app, then Finder; never a text editor |
+| `.ts` that is neither text nor video, or unreadable | Follows "Files that aren't text" |
+| `.ts` on a slow network disk or in iCloud | Decided within about 3 s |
+
+**Swift lesson:** a task group waits for all its children before it returns, so racing a blocking file read against a timer inside a task group can't enforce a timeout. The helper's 3-second read limit (`Deadline` in `FileRouterPlatform`) runs the read and a timer on dispatch queues and takes whichever finishes first; a read that hangs is simply left behind.
+
 ## 6. Ideas not built yet
 
 - Rules by name (`Dockerfile` → Zed, `LICENSE` → TextEdit), by folder, or by first line (`#!/usr/bin/env python3`).
-- Fix `.ts` properly: route it through the helper, TypeScript to the editor and video to the player. MPEG-TS files have the byte `0x47` every 188 bytes.
+- ✅ Fix `.ts` properly: route it through the helper, TypeScript to the editor and video to the player. MPEG-TS files have the byte `0x47` every 188 bytes (192 for `.m2ts`-style packets), but a recording can start mid-packet, so look for the sync byte at any of the first 188/192 positions; text that is mostly printable ASCII is never video. Done in 1.3, made sturdier in 1.4 (`docs/DESIGN.md` §16).
 - Hold Option while opening to choose an app once.
 - "Why did this open here?": drop a file to see its type, its default app and which rule matched (`filerouter why` covers part of this).
 

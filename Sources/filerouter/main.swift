@@ -23,6 +23,7 @@ let usage = """
                              before deleting the app: put every managed type back (Homebrew runs this)
 
     Every command accepts --help. Exit status: 0 success, 1 failure, 2 wrong usage.
+    prepare-uninstall: 0 = safe to delete FileRouter, 1 = don't (a type still opens with FileRouter Helper).
     """
 
 /// One line of help per command.
@@ -38,7 +39,7 @@ let commandHelp: [String: String] = [
     "finish": "filerouter finish [--yes]\n  Finishes an apply or undo that was interrupted.",
     "restore": "filerouter restore <snapshot-id> [--yes]\n  Emergency: writes a whole snapshot back, overwriting everything since.\nfilerouter restore initial [--yes]\n  Every managed type goes back to how it was before FileRouter; types others changed are left alone.",
     "snapshot": "filerouter snapshot [note]\n  Saves a snapshot of the LaunchServices settings now.",
-    "prepare-uninstall": "filerouter prepare-uninstall [--yes]\n  Puts every file type FileRouter manages back to how it was before FileRouter and makes macOS forget\n  FileRouter Helper, so the app can be deleted safely. Your choices stay in the settings file.\n  Homebrew runs this on `brew uninstall` and `brew upgrade`.",
+    "prepare-uninstall": "filerouter prepare-uninstall [--yes]\n  Puts every file type FileRouter manages back to how it was before FileRouter (types other apps\n  changed since are left alone) and makes macOS forget FileRouter Helper, so the app can be deleted\n  safely. An unfinished change is finished first. The settings file isn't read or changed, so your\n  choices stay. Homebrew runs this on `brew uninstall` and `brew upgrade`.\n  Exit status: 0 = safe to delete FileRouter. 1 = don't: a file type still opens with FileRouter\n  Helper, or that couldn't be checked.",
 ]
 
 /// Allowed arguments per command: (accepts --yes, number of positional arguments).
@@ -88,7 +89,7 @@ do {
     case "undo": try ApplyCommands.undo(yes: opts.yes)
     case "finish": try ApplyCommands.finish(yes: opts.yes)
     case "restore": try WriteCommands.restore(id: opts.positional[0], yes: opts.yes)
-    case "prepare-uninstall": try ApplyCommands.prepareUninstall(yes: opts.yes)
+    case "prepare-uninstall": exit(ApplyCommands.prepareUninstall(yes: opts.yes))
     default: break
     }
 } catch {

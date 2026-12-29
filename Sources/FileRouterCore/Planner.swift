@@ -14,7 +14,7 @@ public struct Change: Sendable, Hashable, Codable {
     }
 }
 
-public enum PlanError: Error, Equatable, CustomStringConvertible {
+public enum PlanError: FileRouterError, Equatable {
     case stale(HandlerKey)
     case duplicateKey(HandlerKey)
 

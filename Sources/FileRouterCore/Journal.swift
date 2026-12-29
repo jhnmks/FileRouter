@@ -82,6 +82,11 @@ public struct JournalRecord: Sendable, Codable, Identifiable {
         self.state = state
     }
 
+    /// The note of the record an uninstall (`brew uninstall`, `brew upgrade`, Uninstall FileRouter)
+    /// writes when it puts every type back. It never touches the settings file.
+    public static let uninstallNote = "uninstall"
+    public var isUninstall: Bool { note == Self.uninstallNote }
+
     public var isComplete: Bool { (state ?? .complete) == .complete }
     public var isUndone: Bool { undoneAt != nil }
     /// Something is left to finish: an apply that stopped midway, a missing lsd restart, or an

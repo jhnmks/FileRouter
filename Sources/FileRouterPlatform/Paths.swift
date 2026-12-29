@@ -1,8 +1,25 @@
+import FileRouterCore
 import Foundation
 
 public enum Identity {
     public static let appBundleID = "local.filerouter-app"
     public static let helperBundleID = "local.filerouter-app.helper"
+
+    /// The one check for "is this FileRouter Helper?" (review 2, B11). Bundle IDs ignore case.
+    public static func isHelper(_ bundleID: String?) -> Bool {
+        bundleID?.caseInsensitiveCompare(helperBundleID) == .orderedSame
+    }
+
+    /// An entry that sends files to the helper, in any role. Such an entry is always FileRouter's.
+    public static func usesHelper(_ entry: HandlerEntry) -> Bool {
+        entry.roles.values.contains(where: isHelper)
+    }
+
+    /// The one answer to "which types use the helper?" (review 2, B2): for the moved-app repair,
+    /// the recheck after a restart, the notices and uninstall.
+    public static func keysUsingHelper(_ entries: [HandlerEntry]) -> [HandlerKey] {
+        Array(Set(entries.filter(usesHelper).compactMap(\.key))).sorted()
+    }
 }
 
 public struct Paths: Sendable {

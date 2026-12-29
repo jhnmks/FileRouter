@@ -2,7 +2,7 @@
 
 Companion to `docs/MACOS-NOTES.md`, which keeps what we learned and the safety rules from the original project handoff ("the handoff" below). This file says what was built and why.
 
-> **How to read this file.** Sections 0–13 record how FileRouter was designed and built, milestone by milestone, and describe some things that were planned but never built (`doctor`, `FileRouterPlatformTests` as first described, `HandlerFile.swift`, `original-handlers.json`, `UNINSTALL.txt`, and the config keys `noExtensionFiles` and `extensions`). The current state is in **section 14 (v1.0)** and **section 15 (v1.2)**. Where they disagree with earlier sections, the later sections win.
+> **How to read this file.** Sections 0–13 record how FileRouter was designed and built, milestone by milestone, and describe some things that were planned but never built (`doctor`, `FileRouterPlatformTests` as first described, `HandlerFile.swift`, `original-handlers.json`, `UNINSTALL.txt`, and the config keys `noExtensionFiles` and `extensions`). The current state is in **section 14 (v1.0)**, **section 15 (v1.2)** and **section 16 (1.4)**. Where they disagree with earlier sections, the later sections win.
 
 Labels follow the handoff: **[Tested]** on the owner's Mac, **[Reported]** from docs or other projects, **[Idea]** unchecked. **[OWP]** means "read in OpenWithPanel's source code, not run by us" (https://github.com/zhaojiannet/openwithpanel, MIT). We take ideas from it, not code. If code is ever copied, keep its MIT notice.
 
@@ -394,7 +394,7 @@ Every command that writes shows the plan and asks, unless `--yes` is given.
 | Core and Platform split with fakes for tests | **Adopt** |
 | Initial snapshot, 20 history, `UNINSTALL.txt`, uninstall restores first and stops on any failure | **Adopt** (milestone 5) |
 | Groups with per-type overrides | **Adopt** (milestone 4) |
-| Exclude `.ts`, `.r`, `.exs`, `.fs` from the Code group (they are video, Rez, Logic, shaders to macOS) | **Adopt** as warnings plus exclusion by default |
+| Exclude `.ts`, `.r`, `.exs`, `.fs` from the Code group (they are video, Rez, Logic, shaders to macOS) | **Adopt** as warnings plus exclusion by default for `.r`, `.exs`, `.fs`. **`.ts` changed in 1.3:** it is in Source Code and routed per file by FileRouter Helper when Source Code has an app (section 16) |
 | "What FileRouter wrote" screen listing every place we change | **Adopt** (milestone 3, cheap and builds trust) |
 | Diagnose: drop a file to see why it opens where it does | **Adopt** as `filerouter why`, later in the window |
 | Rules by name, folder, text or binary, first match wins | **Later.** Router already returns `Reason`, so rules slot in |
@@ -457,7 +457,7 @@ Read-only commands (`status`, `snapshot`, `why`) can be built and run without as
 
 **Core**
 - `Catalog.swift`: 6 groups (Plain Text, Markdown & Docs, Source Code, Shell Scripts, Config & Data, Files Without Extension).
-  - Warnings for shared extensions (`.m`, `.pl`, `.lock`, and `.ts`/`.csv`/`.pem` if added).
+  - Warnings for shared extensions (`.m`, `.pl`, `.lock`, and `.ts`/`.csv`/`.pem` if added). Since 1.3, `.ts` is in Source Code and routed per file by FileRouter Helper (section 16).
   - Forbidden types: browser files (`html`) and anything that runs or installs (`app`, `command`, `pkg`).
 - `Config.swift`: `groups` (group → app), `overrides` (extension → app), `custom` (extra extensions per group), `binaryAction`.
 - `Desired.swift`: config → wanted handlers.
@@ -502,7 +502,7 @@ Changes since section 13:
   - Archives & Installers: Archives, plus Disk Images & Installers, which is **view only** (`isReadOnly`) and never written
 - **Config:** `excluded` (per-extension "Not Set": leave it to macOS even when the category has an app).
 - **Fix:** the "already effective, skip" check and the check after Apply now cover every extension of a shared type. Before, `.cxx`/`.cc` were skipped because `.cpp` already opened in Zed.
-- **Warnings:** kept only where a different *kind* of file is affected (`.key`, `.obj`, and `.ts`/`.pem`/`.r`/`.exs` if added). Shown in the row.
+- **Warnings:** kept only where a different *kind* of file is affected (`.key`, `.obj`, and `.pem`/`.r`/`.exs` if added). Shown in the row. (At 1.0 `.ts` was warned about too; since 1.3 it is in Source Code, and when Source Code has an app FileRouter Helper sends each `.ts` file to the Source Code or Video app. The row explains this. See section 16.)
 - **Finder icons:** "Refresh File Icons…" restarts the user's `iconservicesagent` and Finder after confirmation. Some icons only update after logout.
 - **Install:** `scripts/deploy.sh` (bundle, install to `/Applications`, relaunch). `install.sh` re-registers the embedded helper and waits 2 s.
 
@@ -516,7 +516,7 @@ An audit checklist is in `docs/AUDIT.md`.
 **1.1**
 - Files Without Extension: the status row reads "Files without an extension right now", with LICENSE, Makefile and .zshrc as examples.
 
-## 15. State at v1.2 [audit fixes, 29 Dec 2026]
+## 15. State at v1.2 [audit fixes, 28 Dec 2026]
 
 Every finding in `docs/AUDIT-REPORT.md` is fixed (marked ✅ there). The main changes:
 
@@ -530,7 +530,65 @@ Every finding in `docs/AUDIT-REPORT.md` is fixed (marked ✅ there). The main ch
 - **Tests:** a temporary-folder sandbox with stubbed system hooks (`Tests/FileRouterPlatformTests`); writes never reach the real settings from a test.
 - **Owner decisions:** D1 just before, D2 linked rows, D3 `selftest` removed, D4 no default editor (macOS's text editor is used), D5 any script type may be set; runnable files stay blocked.
 
-## 16. Open questions (remaining)
+## 16. Review 2 fixes (1.4) [released 29 Dec 2026]
+
+Fixes for `docs/audit-review-2.md` (review of 28 Dec 2026). The app's `Info.plist` files still say 1.3.0 until the release.
+
+**Uninstall** (the window, `filerouter prepare-uninstall` and Homebrew all use the same engine path)
+- **No more "apply an empty configuration".** Uninstall puts types back straight from the ownership list (`ownership.json`) under one write lock: a snapshot, an undo record with the note "uninstall", one write, one `lsd` restart. The settings file is never read or rewritten, so a settings file with a mistake can't block uninstalling, and choices can't be lost.
+- **Success is decided by the settings on disk:** nothing may still name FileRouter Helper. "Which app opens it now" after putting a type back is only a note, because macOS may pick another app (the original was deleted, or macOS's default is the same app). The same holds for undo and for Not Set in a normal apply. Apps the user just chose must still really open; that check is unchanged and can offer **Ask macOS**.
+- **Helper entries are always FileRouter's.** If FileRouter lost track of one (after `filerouter restore <id>` or a deleted state folder), uninstall lists it ("goes back to macOS's choice") and removes it.
+- **Unfinished changes come first.** An unfinished apply or undo blocks a new apply, Ask macOS, Undo Back to Here (unless that record is in the list) and uninstall; the window shows the "didn't finish" sheet with **Finish** and **Undo**. `prepare-uninstall` finishes it first (asks unless `--yes`).
+- **Nothing counts as applied afterwards.** `applied-config.json` is removed, so after reinstalling, Review and Apply then Undo keeps the choices. FileRouter 1.3 left the emptied choices as "last applied" after its uninstall; 1.4 ignores that leftover.
+- **Cleared choices.** FileRouter 1.3 could empty the settings file when its uninstall stopped. If the newest history change put every type back and left no choices (which is also what Stop Managing All looks like), the window shows "Your choices were cleared on …" with **Restore Choices** (writes the old choices back into the settings file after saving a copy; no file type changes) or **Keep Cleared**. `filerouter status` mentions it too.
+- **Unregistering.** macOS is told to forget every registered FileRouter Helper (this copy's and the one macOS currently knows). If `lsregister` can't start, FileRouter reports it instead of crashing.
+- **"Also delete my data":** the settings file first (if it's a link into a dotfiles folder, only the link is removed and the dotfiles file stays; the user is told where), history last; the lock file is removed after the lock is released. Start Over does the same for links and works when run twice.
+- **The "Uninstalled" sheet** blocks everything except Quit, and FileRouter quits when it closes. If moving itself to the Trash failed, the title says "Almost Done: Move FileRouter to the Trash". If installed with Homebrew, it says to also run `brew uninstall --cask filerouter`. Return no longer starts Uninstall.
+- **`prepare-uninstall` exit status:** 0 = safe to delete FileRouter; 1 = don't (a type still opens with FileRouter Helper, an `lsd` restart is still owed, that couldn't be checked, or the user said no). Any other failure prints a warning and exits 0 when nothing uses the helper (D1). It waits up to 30 s if another FileRouter holds the lock, lists types left alone even when nothing else changes, and always asks unless `--yes`.
+- **Homebrew cask** (`packaging/homebrew/Casks/filerouter.rb`): `must_succeed: true`, so exit 1 stops `brew uninstall`/`brew upgrade` before the app is deleted. If the app isn't in the cask's folder, it says so and leaves types alone. `--zap` also deletes `~/Library/Preferences/local.filerouter-app.plist`. It needs FileRouter 1.4 or later: 1.3's app has no such exit codes, so the cask was published together with 1.4.
+- **Quit requests.** When another app asks FileRouter to quit (Homebrew's `uninstall quit:`), it quits without the "discard unapplied changes?" question. Logout and shutdown still ask.
+- **`brew upgrade`** still puts types back first, because Homebrew can't tell an upgrade from an uninstall (D2). Afterwards the window shows "FileRouter was updated or reinstalled… Apply them to set your file types again" with **Review and Apply**, and statuses read "not applied yet" instead of "taken over". Statuses now compare with what FileRouter really applied (its ownership list), not with the settings file.
+
+**Undo**
+- **Undo and Undo Back to Here are one combined change:** one snapshot, one write, one restart, one check, one row per type. The records are undone in memory, newest to oldest, so the conflict rules are the same as undoing them one at a time. If it stops, `finish` completes all of them together.
+- **"Restart needed" is saved before writing**, for undo and uninstall as for apply, so a retry after a failed `lsd` restart still restarts.
+- **Conflicts.** A type another app changed is no longer FileRouter's if FileRouter didn't manage it before that change, so no empty review is left behind.
+- **Restores.** Undoing a snapshot restore keeps the ownership list; finishing an interrupted restore keeps the last applied choices.
+- **Helper first.** An undo that puts back a FileRouter Helper entry first makes sure macOS knows the helper in this copy (registers it if needed).
+- **CLI:** `filerouter undo` now reports a write that didn't read back exactly.
+
+**The helper and moving the app**
+- **One question, one answer.** A single function answers "which types use the helper?" (files without an extension and `.ts`). The moved-app repair, the recheck after a restart, the notices and uninstall all use it.
+- **Another copy of FileRouter** (D5). If macOS knows the helper in another copy that still exists (and isn't temporary or in the Trash), FileRouter no longer takes it over just by being opened. A bar says where the other copy is, with **Use This Copy** and **Keep the Other**; it never suggests deleting the other copy. Temporary places are refused: `/tmp`, `/var/tmp`, `/var/folders` (with or without `/private`), the Trash (`~/.Trash`, `/Volumes/*/.Trashes`), App Translocation and read-only disk images. After registering, FileRouter checks that macOS really uses this copy.
+- **Registering fails.** An apply still sets everything else; only the helper's types (files without an extension, `.ts`) stay as they were, and the result says why.
+
+**`.ts` files** (FileRouter Helper; only when Source Code has an app and `.ts` follows its category)
+- **Video is recognised even when a recording starts mid-packet:** the sync byte `0x47` may sit at any of the first 188 (or 192) positions. Text that is mostly printable ASCII never counts as video.
+- **Video goes to** the Video app → the app that opened `.ts` before FileRouter → macOS's default app for movies → shown in Finder. Never a text editor.
+- **Neither text nor video, or unreadable:** follows "Files that aren't text" (D4).
+- **Source Code app not installed:** `.ts` is left alone like the other code types and marked "isn't installed".
+- **The 3-second read limit really works** (`Deadline`): slow network disks or iCloud files no longer hold the helper.
+
+**Finder service** ("Always Open This Kind With…")
+- Opens FileRouter's window with a sheet. It refuses, with a message, while FileRouter is busy, another sheet is open, a change didn't finish, or the settings file has a problem (the window then shows its repair options). If the service just started FileRouter, it waits for the settings to be read.
+- **For `.ts` it asks** (D3): "TypeScript files" (sets the Source Code app, for all Source Code files, which it says), "Video files" (sets the Video app; needs a Source Code app so each file is checked) or "Every .ts file, video included" (one app, no per-file check). The default follows what the clicked file is.
+- **The review shows only this change**, planned from the saved choices. Cancel drops it. Other unapplied edits in the window are kept separately and stay unapplied afterwards. With several files selected it says only the first kind is set. **Other…** lets you pick any app.
+
+**Small texts**
+- Errors always read in plain words (one error protocol).
+- "Files without an extension" everywhere.
+- Results show the app files really open in, not "FileRouter Helper".
+- History shows loading and failed states, uses clearer titles ("Apply · 3 file types and your choices", "Uninstall: every type put back"), and explains that `restore initial` is different from restoring a snapshot.
+- README, the in-app guide, `docs/ROADMAP.md` and `docs/MACOS-NOTES.md` now match the app (review 2, L10 and L20).
+
+**Owner decisions (review 2)** — numbered separately from section 15's. Listed so the owner can object:
+- **D1** A failed release stops `brew uninstall`/`brew upgrade` only if something still points at the helper.
+- **D2** `brew upgrade` keeps putting types back, with one-click re-apply.
+- **D3** The `.ts` Finder choice asks which files are meant.
+- **D4** `.ts` content that is neither text nor video follows "Files that aren't text".
+- **D5** A second copy only takes over the helper if the registered one is gone or the user agrees.
+
+## 17. Open questions (remaining)
 
 - Does `LSHandlerPreferredVersions` matter? Tested form has it, OpenWithPanel omits it.
 - Does the setting survive a macOS update? (Test on the next 27.x update.)

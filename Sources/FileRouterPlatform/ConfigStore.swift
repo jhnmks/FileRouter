@@ -1,7 +1,7 @@
 import FileRouterCore
 import Foundation
 
-public enum ConfigError: Error, CustomStringConvertible, Equatable {
+public enum ConfigError: FileRouterError, Equatable {
     /// The file (or the link to it) exists but can't be read.
     case unreadable(String)
     /// The file was read but isn't a valid settings file.
@@ -111,9 +111,29 @@ public struct ConfigStore: Sendable {
     public func restore(_ data: Data?) throws {
         if let data {
             try write(data)
-        } else if (try? readRaw()) != nil {
-            try FileManager.default.removeItem(at: writeTarget)
+        } else {
+            try remove()
         }
+    }
+
+    /// Whether the settings path is a link (for example into a dotfiles folder).
+    var isLink: Bool {
+        (try? paths.configFile.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+    }
+
+    /// Removes the settings file. If it's a link, only the link goes: the file it points to (in a
+    /// dotfiles folder) is left alone and returned, so the user can be told where it is. A dead
+    /// link is never left behind, because reading one is an error (review 2, M16).
+    @discardableResult
+    public func remove() throws -> URL? {
+        let fm = FileManager.default
+        if isLink {
+            let target = writeTarget
+            try fm.removeItem(at: paths.configFile)
+            return fm.fileExists(atPath: target.path) ? target : nil
+        }
+        if fm.fileExists(atPath: paths.configFile.path) { try fm.removeItem(at: paths.configFile) }
+        return nil
     }
 
     private func backupURL() throws -> URL {
@@ -137,12 +157,26 @@ public struct ConfigStore: Sendable {
         return dest
     }
 
-    /// "Start Over": moves an unreadable or broken file into the backups folder and returns where.
-    public func backupAndRemove() throws -> URL {
-        let dest = try backupURL()
-        try FileManager.default.copyItem(at: writeTarget, to: dest)
-        try FileManager.default.removeItem(at: writeTarget)
-        return dest
+    public struct StartOver: Sendable {
+        /// Where a copy of the old file was saved (nil if it couldn't be read at all).
+        public let backup: URL?
+        /// For a linked file: the file in the dotfiles folder, which is left where it is.
+        public let linkedFile: URL?
+    }
+
+    /// "Start Over": saves a copy of an unreadable or broken file in the backups folder, then removes
+    /// it. A linked file stays in its folder and only the link goes, so a second Start Over (or a
+    /// dead link) can't fail (review 2, M16).
+    public func backupAndRemove() throws -> StartOver {
+        let fm = FileManager.default
+        var backup: URL?
+        if fm.isReadableFile(atPath: writeTarget.path) {
+            let dest = try backupURL()
+            try fm.copyItem(at: writeTarget, to: dest)
+            backup = dest
+        }
+        let linked = try remove()
+        return StartOver(backup: backup, linkedFile: linked)
     }
 }
 
@@ -160,8 +194,4 @@ public enum FileHead {
         }
     }
 
-    public static func kind(of url: URL) -> ContentKind {
-        guard let head = read(url) else { return .unreadable }
-        return Sniffer.classify(head)
-    }
 }

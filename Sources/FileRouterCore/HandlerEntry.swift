@@ -92,7 +92,7 @@ extension HandlerEntry: CustomStringConvertible {
     public var description: String { PlistValue.dict(raw).description }
 }
 
-public enum LSHandlersCodecError: Error, Equatable, CustomStringConvertible {
+public enum LSHandlersCodecError: FileRouterError, Equatable {
     case notADictionary
     case handlersNotAnArray
     case entryNotADictionary(index: Int)

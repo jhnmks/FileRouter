@@ -9,7 +9,6 @@ struct FormatItem: Identifiable, Hashable {
     let resolved: ResolvedFormat?
     let isCustom: Bool
     var id: String { ext }
-    var warning: String? { Catalog.warnings[ext] }
 }
 
 struct GroupItem: Identifiable {
@@ -46,12 +45,30 @@ struct SnapshotInfo: Identifiable {
     var isInitial: Bool { id == SnapshotStore.initialID }
 }
 
+
 /// A file picked in Finder: its extension, the category it's in (if any), and why it can't be set.
-struct QuickTarget {
+/// Worked out once, off the main thread (review 2, M5, B12).
+struct QuickTarget: Identifiable {
+    let id = UUID()
     let url: URL
     let ext: String
     let groupID: String?
     let refusal: String?
+    /// Other kinds that were selected too; only this one is set.
+    let otherKinds: [String]
+    /// .ts: the file looks like video, and whether .ts is checked per file now.
+    let isVideo: Bool
+    let isRouted: Bool
+    /// The apps to offer for each scope.
+    let apps: [FinderChoice.Scope: [AppRef]]
+    /// What opens it now.
+    let current: String?
+
+    var isSmart: Bool { Catalog.smartRoutes[ext] != nil }
+    var defaultScope: FinderChoice.Scope {
+        guard isSmart else { return .kind }
+        return isVideo && isRouted ? .video : .typescript
+    }
 }
 
 enum AppChoice: Hashable {
@@ -61,12 +78,13 @@ enum AppChoice: Hashable {
     case other
 }
 
+/// The open sheet. Data a sheet shows travels with it, so the two can't disagree (review 2, B6).
 enum Flow: Identifiable {
     case changes
     case addExtension(String)
     case guide
     case history
-    case quickChoose
+    case quickChoose(QuickTarget)
 
     var id: String {
         switch self {
@@ -74,7 +92,7 @@ enum Flow: Identifiable {
         case .addExtension(let g): "add-\(g)"
         case .guide: "guide"
         case .history: "history"
-        case .quickChoose: "quick"
+        case .quickChoose(let t): "quick-\(t.id)"
         }
     }
 }
@@ -90,9 +108,16 @@ enum Stage {
     case recovery(JournalRecord)
     case asked([Engine.AskResult])
     /// Uninstall: review what goes back before FileRouter removes itself.
-    case uninstallReview
-    /// Uninstall finished; the app is in the Trash and quits when the sheet closes.
-    case uninstalled(String)
+    case uninstallReview(ReleasePlan, [ChangeRow])
+    /// Uninstall finished; the app quits when the sheet closes. `trashed`: it's in the Trash.
+    case uninstalled(String, trashed: Bool)
+}
+
+/// After FileRouter set its helper up again, or found it in another copy (review 2, H5, H6).
+struct HelperNotice {
+    let text: String
+    /// Another copy's helper is in use: offer to use this one (owner decision D5).
+    var canTakeOver = false
 }
 
 @MainActor
@@ -136,7 +161,22 @@ final class AppModel {
     /// What the review sheet showed. Apply passes it on, so what runs is what was approved.
     @ObservationIgnored var lastPlan: PlannedApply?
     /// What a plan reads from disk, loaded in the background by `refresh` (audit M14).
-    @ObservationIgnored private var inputs: Engine.Inputs?
+    @ObservationIgnored private(set) var inputs: Engine.Inputs?
+    /// The Finder service's change while its review is open: the window's own edits, put back
+    /// afterwards, and the change to add to them once it's applied (review 2, M4).
+    struct QuickStash {
+        let edits: RouterConfig
+        let change: (inout RouterConfig) -> Void
+    }
+    @ObservationIgnored var quickStash: QuickStash?
+    /// An apply or undo that didn't finish (from the last refresh).
+    private(set) var pending: JournalRecord?
+    /// The newest record in the history (for "FileRouter was updated").
+    private(set) var lastRecord: JournalRecord?
+    /// Choices FileRouter 1.3 may have cleared while uninstalling (review 2, C2).
+    private(set) var clearedChoices: Engine.ClearedChoices?
+    /// Uninstall finished: everything but Quit is blocked (review 2, M14).
+    var isUninstalled = false
 
     @ObservationIgnored let icons = IconCache()
     @ObservationIgnored let engine: Engine
@@ -150,6 +190,33 @@ final class AppModel {
         return false
     }
 
+    /// Buttons and menu items that start something.
+    var canAct: Bool { !isBusy && !isUninstalled }
+
+    /// The one check before any flow starts (review 2, B5). nil: go ahead; otherwise why not.
+    /// - `from`: the sheet this is started from (History starts Undo Back to Here).
+    /// - `needsSettings`: the flow plans from the settings file, so it must be readable and loaded.
+    func blocker(from: Flow? = nil, needsSettings: Bool = true, allowUnfinished: Bool = false) -> String? {
+        if isBusy { return "FileRouter is applying a change. Try again in a moment." }
+        if isUninstalled { return "FileRouter has been uninstalled. Quit it to finish." }
+        if let flow, flow.id != from?.id { return "Close the open window in FileRouter first." }
+        if !allowUnfinished, let pending {
+            return "A change from \(pending.date.formatted(date: .abbreviated, time: .shortened)) didn't finish. Finish or undo it first."
+        }
+        if needsSettings, let configProblem {
+            return "\(configProblem)\n\nFix the file, or use the options in FileRouter's window, then try again."
+        }
+        if needsSettings, inputs == nil || isLoading { return "FileRouter is still reading your settings. Try again in a moment." }
+        return nil
+    }
+
+    /// FileRouter was updated or reinstalled: uninstalling put every type back and kept the choices,
+    /// which now wait to be applied again (review 2, M12, owner decision D2).
+    var choicesWaitAfterUpdate: Bool {
+        guard lastRecord?.isUninstall == true, configProblem == nil, saved.hasChoices else { return false }
+        return inputs?.ownership.isEmpty == true && hasPendingWork
+    }
+
     /// FileRouter should live in Applications: macOS remembers the helper's location, and a copy
     /// in a build folder or a download can move or disappear.
     var locationWarning: String? {
@@ -159,7 +226,7 @@ final class AppModel {
         if !Engine.isLastingLocation(Bundle.main.bundleURL) {
             return "FileRouter is running from a temporary location. Move it to your Applications folder and open it from there."
         }
-        return "FileRouter isn't in your Applications folder. Move it there before setting up files without an extension, or that setting may stop working when this copy moves."
+        return "FileRouter isn't in your Applications folder. Move it there before setting up files without an extension or .ts files, or they may stop opening when this copy moves."
     }
 
     init() {
@@ -176,6 +243,7 @@ final class AppModel {
         repairHelperIfMoved()
         refresh()
         if let pending = try? engine.pendingRecord() {
+            self.pending = pending
             stage = .recovery(pending)
             flow = .changes
         } else if !UserDefaults.standard.bool(forKey: Self.guideShownKey) {
@@ -185,46 +253,55 @@ final class AppModel {
         }
     }
 
-    private static let guideShownKey = "didShowGuide"
-
-    /// The file picked with Finder's "Always Open This Kind With…".
-    var quickTarget: QuickTarget?
+    static let guideShownKey = "didShowGuide"
 
     /// The History sheet: every record newest first, and the snapshot names.
     var history: [JournalRecord] = []
     var snapshots: [SnapshotInfo] = []
+    enum HistoryState { case loading, loaded, failed(String) }
+    var historyState = HistoryState.loading
 
-    /// Uninstall review: the release plan and its rows, and whether to delete settings and history.
-    @ObservationIgnored var uninstallPlan: PlannedApply?
-    var uninstallRows: [ChangeRow] = []
+    /// Uninstall review: whether to delete settings and history too.
     var uninstallDeletesData = false
 
     /// Shown once after FileRouter re-registered its helper because the app was moved.
-    private(set) var helperNotice: String?
+    private(set) var helperNotice: HelperNotice?
 
     func dismissHelperNotice() { helperNotice = nil }
 
-    /// If FileRouter was moved, point macOS at the helper inside this copy (roadmap task 1).
-    private func repairHelperIfMoved() {
+    /// "Files without an extension and .ts files", for the types that use the helper.
+    static func helperTypesText(_ types: [HandlerKey]) -> String {
+        let labels = types.map { $0 == Desired.noExtensionKey ? "files without an extension" : TypeResolver.label(for: $0) + " files" }
+        guard let last = labels.last else { return "Files" }
+        let text = labels.count == 1 ? last : labels.dropLast().joined(separator: ", ") + " and " + last
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+
+    /// If FileRouter was moved, point macOS at the helper inside this copy (roadmap task 1). Another
+    /// copy that is still there is only replaced if the user agrees (`takeOver`, owner decision D5).
+    func repairHelperIfMoved(takeOver: Bool = false) {
         let engine = engine
+        helperNotice = nil
         Task {
-            let result = await Task.detached { engine.repairHelperIfMoved() }.value
+            let result = await Task.detached { engine.repairHelperIfMoved(takeOver: takeOver) }.value
             switch result {
             case .notNeeded: return
-            case .reregistered(let previous):
-                let gone = previous.map { !FileManager.default.fileExists(atPath: $0.path) } ?? true
-                helperNotice = gone
-                    ? "FileRouter was moved, so it set up its helper again here. Files without an extension keep working."
-                    : "FileRouter now uses the helper in this copy. Another copy is still at \(previous!.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path); you can delete it."
-            case .failed(let why):
-                helperNotice = "Files without an extension may not open: \(why)"
+            case .reregistered(_, let types):
+                helperNotice = HelperNotice(
+                    text: "FileRouter set up its helper in this copy. \(Self.helperTypesText(types)) keep opening as you chose.")
+            case .otherCopy(let app, let types):
+                helperNotice = HelperNotice(
+                    text: "\(Self.helperTypesText(types)) are opened by FileRouter Helper in another copy of FileRouter, at \(app.path). Keep using that copy, or use this one instead.",
+                    canTakeOver: true)
+            case .failed(let why, let types):
+                helperNotice = HelperNotice(text: "\(Self.helperTypesText(types)) may not open: \(why)")
             }
             refresh()
         }
     }
 
     func showGuide() {
-        guard !isBusy else { return }
+        if let why = blocker(needsSettings: false, allowUnfinished: true) { return report(why) }
         flow = .guide
     }
 
@@ -380,9 +457,37 @@ final class AppModel {
 
     /// Where the helper sends files of these extensions: the Source Code app for .ts, the chosen
     /// editor for files without an extension.
-    func helperTarget(for exts: [String]) -> String? {
-        if let route = exts.lazy.compactMap({ Catalog.smartRoutes[$0] }).first { return draft.groups[route.textGroup] }
-        return draft.helperEditor
+    func helperTarget(for exts: [String], in config: RouterConfig? = nil) -> String? {
+        Desired.helperTarget(for: exts, in: config ?? draft)
+    }
+
+    /// The app a double-click really ends up in: for FileRouter Helper, the app it sends text to
+    /// (review 2, L7). nil: macOS's own choice.
+    func realApp(_ bundleID: String?, ext: String) -> String? {
+        guard Identity.isHelper(bundleID) else { return bundleID }
+        return helperTarget(for: [ext], in: saved) ?? LaunchServicesControl.defaultAppBundleID(forType: "public.plain-text")
+    }
+
+    /// "Zed after you apply", or for .ts when only the Video app changed, what really changes (review 2, L7).
+    func pendingText(ext: String, chosen: String) -> String {
+        if let route = Catalog.smartRoutes[ext], draft.groups[route.textGroup]?.lowercased() == saved.groups[route.textGroup]?.lowercased(),
+            draft.groups[route.videoGroup]?.lowercased() != saved.groups[route.videoGroup]?.lowercased()
+        {
+            return "video goes to \(draft.groups[route.videoGroup].map { name(for: $0) } ?? "macOS's video app") after you apply"
+        }
+        return "\(name(for: chosen.isEmpty ? nil : chosen)) after you apply"
+    }
+
+    /// The warning under an extension, for what the choices do now (review 2, M6).
+    func warning(for ext: String, in config: RouterConfig? = nil) -> String? {
+        let c = config ?? draft
+        if let route = Catalog.smartRoutes[ext] {
+            if c.overrides[ext] != nil {
+                return ".\(ext) is also MPEG video. With its own app, every .\(ext) file opens there, video included."
+            }
+            if c.excluded.contains(ext) || c.groups[route.textGroup] == nil { return nil }
+        }
+        return Catalog.warnings[ext]
     }
 
     /// Other extensions that always change together with this one (one macOS type).
@@ -501,8 +606,9 @@ final class AppModel {
     }
 
     func discard() {
-        guard !isBusy else { return }
+        guard canAct else { return }
         draft = saved
+        draftBeforeReset = nil
         buildGroups()
         recompute()
     }
@@ -510,11 +616,9 @@ final class AppModel {
     /// Every type FileRouter manages goes back to how it was before FileRouter (types other apps
     /// changed since are left alone). Cancelling the review puts the choices back.
     func stopManagingAll() {
-        guard !isBusy else { return }
+        if let why = blocker() { return report(why) }
         draftBeforeReset = draft
-        draft.groups = [:]
-        draft.overrides = [:]
-        draft.excluded = []
+        draft = Engine.releasingAll(draft)
         recompute()
         if hasPendingWork {
             beginApply()
@@ -526,7 +630,7 @@ final class AppModel {
         }
     }
 
-    private func pickOtherApp(_ done: @escaping (String) -> Void) {
+    func pickOtherApp(_ done: @escaping (String) -> Void) {
         // Run after the menu closes; a modal panel from inside a menu action misbehaves.
         Task { @MainActor in
             let panel = NSOpenPanel()
@@ -539,7 +643,7 @@ final class AppModel {
                 report("\(url.deletingPathExtension().lastPathComponent) can't be used: it has no bundle identifier, so macOS can't remember it as a default app.")
                 return
             }
-            guard ref.id != Identity.helperBundleID, ref.id != Identity.appBundleID else {
+            guard !Identity.isHelper(ref.id), ref.id != Identity.appBundleID else {
                 alert = "FileRouter can't open files itself. Choose an editor or viewer."
                 return
             }
@@ -557,13 +661,35 @@ final class AppModel {
             configProblem = nil
             configIssues = saved.normalized().issues
         } catch {
-            configProblem = Self.friendly(error)
+            configProblem = plainDescription(error)
             configIssues = []
             saved = RouterConfig()
         }
         draft = saved
         buildGroups()
     }
+
+    /// Offers back the choices FileRouter 1.3 may have cleared (review 2, C2). No file type changes.
+    func restoreClearedChoices() {
+        guard let cleared = clearedChoices, canAct else { return }
+        do {
+            let backup = try engine.restoreClearedChoices(cleared)
+            clearedChoices = nil
+            loadConfig()
+            recompute()
+            alert = "Your choices are back. Click Review and Apply to set your file types again."
+                + (backup.map { " The emptied settings file was saved to \($0.path)." } ?? "")
+        } catch {
+            report(plainDescription(error))
+        }
+    }
+
+    func dismissClearedChoices() {
+        if let id = clearedChoices?.record.id.uuidString { UserDefaults.standard.set(id, forKey: Self.clearedDismissedKey) }
+        clearedChoices = nil
+    }
+
+    private static let clearedDismissedKey = "dismissedClearedChoices"
 
     func retryConfig() {
         loadConfig()
@@ -579,10 +705,15 @@ final class AppModel {
         confirm.addButton(withTitle: "Cancel")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }
         do {
-            let backup = try ConfigStore(paths: engine.paths).backupAndRemove()
-            alert = "Your old settings file was saved to \(backup.path)."
+            let result = try ConfigStore(paths: engine.paths).backupAndRemove()
+            var parts: [String] = []
+            if let backup = result.backup { parts.append("A copy of your old settings file was saved to \(backup.path).") }
+            if let linked = result.linkedFile {
+                parts.append("Your settings file was a link. The file it points to is still at \(linked.path); only the link was removed.")
+            }
+            alert = parts.isEmpty ? "FileRouter starts with new settings." : parts.joined(separator: " ")
         } catch {
-            alert = "Couldn't move the settings file: \(error.localizedDescription)"
+            alert = "Couldn't move the settings file: \(plainDescription(error))"
             return
         }
         retryConfig()
@@ -665,7 +796,10 @@ final class AppModel {
                 for (id, e) in perGroup { cands[id] = AppDirectory.candidates(forExtensions: e) }
                 let canUndo = ((try? engine.undoPreview()) ?? nil) != nil
                 let inputs = Result { try engine.loadInputs(for: configs) }
-                return (actual, cands, engine.helperStatus(), canUndo, inputs)
+                let journal = (
+                    pending: (try? engine.pendingRecord()) ?? nil, last: (try? engine.history().first) ?? nil,
+                    cleared: engine.clearedChoices())
+                return (actual, cands, engine.helperStatus(), canUndo, inputs, journal)
             }.value
             guard generation == refreshGeneration, !Task.isCancelled else { return }
             let updates = pendingUpdates
@@ -675,12 +809,16 @@ final class AppModel {
             candidates = result.1
             helperStatus = result.2
             canUndo = result.3
+            pending = result.5.pending
+            lastRecord = result.5.last
+            let dismissed = UserDefaults.standard.string(forKey: Self.clearedDismissedKey)
+            clearedChoices = result.5.cleared.flatMap { $0.record.id.uuidString == dismissed ? nil : $0 }
             switch result.4 {
             case .success(let loaded):
                 inputs = loaded
             case .failure(let error):
                 inputs = nil
-                planError = Self.friendly(error)
+                planError = plainDescription(error)
             }
             appCache = [:]
             isLoading = false
@@ -690,30 +828,33 @@ final class AppModel {
                 buildGroups()
             }
             recompute()
-            recheckFilesWithoutExtension(generation)
+            recheckHelperTypes(generation, exts: exts)
         }
     }
 
     /// Right after an install or lsd restart, LaunchServices can briefly answer with the fallback app
-    /// for files without an extension. If FileRouter's entry is there but not used yet, ask again for
-    /// a few seconds, without holding back the other results.
-    private func recheckFilesWithoutExtension(_ generation: Int) {
+    /// for types that use FileRouter Helper. If FileRouter's entry is there but not used yet, ask
+    /// again for a few seconds, without holding back the other results. Covers every type that
+    /// uses the helper, .ts too (review 2, H5).
+    private func recheckHelperTypes(_ generation: Int, exts all: [String]) {
         let engine = engine
         recheckTask = Task {
-            let ours = await Task.detached {
-                ((try? HandlerStore(paths: engine.paths).readFromDisk()) ?? [])
-                    .contains { $0.key == Desired.noExtensionKey && $0.roleAll?.lowercased() == Identity.helperBundleID }
+            let exts = await Task.detached { () -> [String] in
+                let keys = Set(Identity.keysUsingHelper((try? HandlerStore(paths: engine.paths).readFromDisk()) ?? []))
+                return all.filter { ext in TypeResolver.key(for: ext).map(keys.contains) ?? false }
             }.value
-            guard ours else { return }
-            for _ in 0..<8 where actual[""] != Identity.helperBundleID {
+            guard !exts.isEmpty else { return }
+            for _ in 0..<8 where exts.contains(where: { !Identity.isHelper(actual[$0]) }) {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard generation == refreshGeneration, !Task.isCancelled else { return }
-                let now = await Task.detached { engine.actualApps(for: [""])[""] }.value
+                let now = await Task.detached { engine.actualApps(for: exts) }.value
                 guard generation == refreshGeneration else { return }
-                if let now, now != actual[""] {
-                    actual[""] = now
-                    recompute()
+                var changed = false
+                for (ext, app) in now where actual[ext] != app {
+                    actual[ext] = app
+                    changed = true
                 }
+                if changed { recompute() }
             }
         }
     }
@@ -730,51 +871,40 @@ final class AppModel {
             lastPlan = planned
             skippedReleases = planned.skippedReleases
             missingApps = planned.frozen
+            // Compared with what FileRouter really applied (its ownership list), not with the
+            // settings file, so choices waiting after an upgrade show as "not applied yet" (review 2, M12).
             statusContext = StatusContext(
                 draft: draft, saved: saved, actual: actual, helperBundleID: Identity.helperBundleID,
-                missingApps: Set(planned.frozen.values), keyFor: TypeResolver.key(for:))
+                frozen: Set(planned.frozen.keys), applied: inputs.ownership, keyFor: TypeResolver.key(for:))
             configIssues = draft.normalized().issues + Linking.conflicts(in: draft, keyFor: TypeResolver.key(for:))
-            changes = planned.changes.map { row(for: $0, planned) }
+            changes = planned.changes.map {
+                row(
+                    for: $0, extensions: planned.extensions(for: $0.key), isRelease: planned.isRelease($0.key),
+                    viaHelper: Identity.isHelper(planned.desired.handlers[$0.key]), config: draft)
+            }
             planError = nil
         } catch {
             lastPlan = nil
             changes = []
-            planError = Self.friendly(error)
+            planError = plainDescription(error)
         }
     }
 
-    private func row(for change: Change, _ planned: PlannedApply) -> ChangeRow {
-        let exts = planned.extensions(for: change.key)
+    /// One row of a review, for an apply or an uninstall (review 2, B9).
+    func row(
+        for change: Change, extensions exts: [String], isRelease: Bool, viaHelper: Bool, config: RouterConfig
+    ) -> ChangeRow {
         let summary = ChangeSummary.make(
-            change, extensions: exts, actual: actual, isRelease: planned.isRelease(change.key),
-            helperBundleID: Identity.helperBundleID, helperEditor: helperTarget(for: exts))
-        let label = change.key == Desired.noExtensionKey
-            ? "Files without extension"
-            : (exts.isEmpty ? TypeResolver.label(for: change.key) : exts.map { "." + $0 }.joined(separator: "  "))
+            change, extensions: exts, actual: actual, isRelease: isRelease,
+            helperBundleID: Identity.helperBundleID, helperEditor: helperTarget(for: exts, in: config))
         var uti: String?
         if case .contentType(let id) = change.key { uti = id }
         let first = exts.first { actual[$0] != summary.to?.lowercased() } ?? exts.first ?? ""
         return ChangeRow(
-            id: change.key.description, key: change.key, extensions: exts, label: label, uti: uti, ext: first,
-            from: summary.from, to: summary.to,
-            viaHelper: summary.kind != .release
-                && planned.desired.handlers[change.key]?.caseInsensitiveCompare(Identity.helperBundleID) == .orderedSame,
-            kind: summary.kind, warnings: exts.compactMap { Catalog.warnings[$0] })
-    }
-
-    /// Plain words for an error: FileRouter's own errors explain themselves; others use macOS's text.
-    static func friendly(_ error: Error) -> String {
-        switch error {
-        case let e as EngineError: e.description
-        case let e as ConfigError: e.description
-        case let e as HandlerStoreError: e.description
-        case let e as JournalError: e.description
-        case let e as OwnershipError: e.description
-        case let e as LockError: e.description
-        case let e as SnapshotError: e.description
-        case let e as LSDError: e.description
-        default: error.localizedDescription
-        }
+            id: change.key.description, key: change.key, extensions: exts,
+            label: TypeResolver.label(for: change.key, extensions: exts), uti: uti, ext: first,
+            from: realApp(summary.from, ext: first), to: summary.to, viaHelper: !isRelease && viaHelper,
+            kind: summary.kind, warnings: isRelease ? [] : exts.compactMap { warning(for: $0, in: config) })
     }
 
     /// SwiftUI alerts may not appear over an open sheet, so use an AppKit alert then (audit M16).

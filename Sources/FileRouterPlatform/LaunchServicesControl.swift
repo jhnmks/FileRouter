@@ -1,8 +1,9 @@
+import FileRouterCore
 import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
-public enum LSDError: Error, CustomStringConvertible {
+public enum LSDError: FileRouterError {
     case killallFailed(Int32)
 
     public var description: String {
@@ -33,6 +34,13 @@ public enum LaunchServicesControl {
     /// The app a double-click would use for this file, as a lowercased bundle ID.
     public static func defaultAppBundleID(forFile url: URL) -> String? {
         NSWorkspace.shared.urlForApplication(toOpen: url)
+            .flatMap { Bundle(url: $0)?.bundleIdentifier?.lowercased() }
+    }
+
+    /// macOS's default app for a type (for example "public.plain-text"), as a lowercased bundle ID.
+    public static func defaultAppBundleID(forType identifier: String) -> String? {
+        guard let type = UTType(identifier) else { return nil }
+        return NSWorkspace.shared.urlForApplication(toOpen: type)
             .flatMap { Bundle(url: $0)?.bundleIdentifier?.lowercased() }
     }
 

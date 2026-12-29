@@ -2,6 +2,7 @@ import AppKit
 import FileRouterCore
 import FileRouterPlatform
 import os
+import Synchronization
 import UniformTypeIdentifiers
 
 /// Started by macOS when it has a file for us. Sends each file on, then quits.
@@ -12,9 +13,9 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     /// Idle time before quitting. Quitting at once loses files opened right after (-600).
     static let idleExit: Duration = .milliseconds(800)
 
-    /// Longest the helper waits to read a file's first bytes (a slow network disk) before giving
-    /// the file to the editor anyway, which shows its own error if it really can't be read.
-    static let readTimeout: Duration = .seconds(3)
+    /// Longest the helper waits to read a file's first bytes (a slow network disk) before treating
+    /// it as unreadable (then the editor shows its own error if it really can't be read).
+    nonisolated static let readTimeout: Double = 3
 
     private let log = Logger(subsystem: Identity.helperBundleID, category: "route")
     private var pending = 0
@@ -43,10 +44,14 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         let batch = batchCount
 
         let config = loadConfig()
+        // Fallback apps are looked up only when a file needs them, once per batch (review 2, B12).
+        let textEditor = Lazy { Self.systemTextEditor() }
         let router = Router(
             config: config ?? RouterConfig(), helperBundleID: Identity.helperBundleID,
-            systemTextEditor: Self.systemTextEditor())
+            systemTextEditorLookup: { textEditor.value })
         let installed: (String) -> Bool = { LaunchServicesControl.appURL(bundleID: $0) != nil }
+        let originalVideoApp = Lazy { Self.originalTSApp() }
+        let systemVideoApp = Lazy { Self.systemMovieApp() }
 
         Task {
             var byApp: [String: [URL]] = [:]
@@ -63,14 +68,16 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
                     // A broken settings file must not lose or misroute files: show them in Finder.
                     decision = .reveal(reason: .brokenConfig)
                 } else if let route = Catalog.smartRoutes[url.pathExtension.lowercased()] {
-                    // .ts: video to the Video app, TypeScript (anything else) to the Source Code app.
+                    // .ts: video to a video app (never a text editor), TypeScript to the Source Code
+                    // app, anything else per "Files that aren't text" (review 2, H8).
                     decision = router.decideSmart(
-                        route, isVideo: isVideo, systemVideoApp: Self.systemApp(for: "public.mpeg-2-transport-stream"),
-                        systemTextApp: Self.systemTextEditor(), isInstalled: installed)
+                        route, kind: kind, isVideo: isVideo,
+                        originalVideoApp: { originalVideoApp.value }, systemVideoApp: { systemVideoApp.value },
+                        isInstalled: installed)
                 } else {
                     decision = router.decide(kind, isInstalled: installed)
                 }
-                log.info("batch \(batch): \(url.lastPathComponent, privacy: .private) kind=\(kind.rawValue, privacy: .public) -> \(decision.description, privacy: .public)")
+                log.info("batch \(batch): \(url.lastPathComponent, privacy: .private) kind=\(kind.rawValue, privacy: .public) video=\(isVideo, privacy: .public) -> \(decision.description, privacy: .public)")
                 switch decision {
                 case .open(let bundleID, _): byApp[bundleID, default: []].append(url)
                 case .reveal: reveal.append(url)
@@ -124,42 +131,62 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Text or binary, and whether it's MPEG transport-stream video. Read in the background; gives
-    /// up after `readTimeout` (then: unreadable, not video).
+    /// up after `readTimeout` (then: unreadable, not video). A read that hangs past the limit no
+    /// longer holds the helper: `Deadline` returns at the limit (review 2, M8).
     static func inspect(_ url: URL) async -> (ContentKind, Bool) {
-        await withTaskGroup(of: (ContentKind, Bool)?.self) { group in
-            group.addTask {
-                await Task.detached { () -> (ContentKind, Bool) in
-                    guard let head = FileHead.read(url) else { return (.unreadable, false) }
-                    return (Sniffer.classify(head), Sniffer.isMPEGTransportStream(head))
-                }.value
-            }
-            group.addTask {
-                try? await Task.sleep(for: readTimeout)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first ?? (.unreadable, false)
+        await Deadline.first(within: readTimeout, default: (ContentKind.unreadable, false)) {
+            guard let head = FileHead.read(url) else { return (.unreadable, false) }
+            return (Sniffer.classify(head), Sniffer.isMPEGTransportStream(head))
         }
     }
 
-    /// The first app macOS offers for a type, other than the helper. TextEdit if there is none.
-    static func systemApp(for uti: String) -> String {
-        guard let type = UTType(uti) else { return RouterConfig.fallbackEditor }
-        for url in NSWorkspace.shared.urlsForApplications(toOpen: type) {
-            if let id = Bundle(url: url)?.bundleIdentifier, id.caseInsensitiveCompare(Identity.helperBundleID) != .orderedSame {
-                return id
-            }
-        }
-        return RouterConfig.fallbackEditor
+    /// The app that opened .ts before FileRouter took it over, from FileRouter's ownership record.
+    /// nil if unknown or if it's the helper itself.
+    nonisolated static func originalTSApp() -> String? {
+        guard let key = TypeResolver.key(for: "ts"),
+            let id = (try? OwnershipStore().load())?[key]?.original.first?.roleAll,
+            !isHelper(id)
+        else { return nil }
+        return id
+    }
+
+    /// macOS's default app for movies (the default, not the first listed). nil if none, or if it's
+    /// the helper itself.
+    nonisolated static func systemMovieApp() -> String? {
+        guard let url = NSWorkspace.shared.urlForApplication(toOpen: .movie),
+            let id = Bundle(url: url)?.bundleIdentifier, !isHelper(id)
+        else { return nil }
+        return id
+    }
+
+    nonisolated private static func isHelper(_ id: String) -> Bool {
+        id.caseInsensitiveCompare(Identity.helperBundleID) == .orderedSame
     }
 
     /// The app macOS opens plain text with, never the helper itself. TextEdit if there is none.
-    static func systemTextEditor() -> String {
+    nonisolated static func systemTextEditor() -> String {
         guard let url = NSWorkspace.shared.urlForApplication(toOpen: .plainText),
             let id = Bundle(url: url)?.bundleIdentifier,
             id.caseInsensitiveCompare(Identity.helperBundleID) != .orderedSame
         else { return RouterConfig.fallbackEditor }
         return id
+    }
+}
+
+/// A value computed the first time it's asked for, then reused.
+private final class Lazy<T: Sendable>: Sendable {
+    private let state: Mutex<T?>
+    private let make: @Sendable () -> T
+
+    init(_ make: @escaping @Sendable () -> T) {
+        self.make = make
+        state = Mutex(nil)
+    }
+
+    var value: T {
+        if let cached = state.withLock({ $0 }) { return cached }
+        let made = make()
+        state.withLock { $0 = made }
+        return made
     }
 }

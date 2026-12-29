@@ -2,7 +2,7 @@ import CoreFoundation
 import FileRouterCore
 import Foundation
 
-public enum HandlerStoreError: Error, CustomStringConvertible {
+public enum HandlerStoreError: FileRouterError {
     case unreadable(underlying: Error)
     case synchronizeFailed
     case cacheDisagrees(cacheCount: Int)

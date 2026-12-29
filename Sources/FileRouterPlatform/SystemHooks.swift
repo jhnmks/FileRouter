@@ -15,8 +15,8 @@ public struct SystemHooks: Sendable {
     public let wait: @Sendable (Double) -> Void
     /// macOS's own way to set a default (asks the user to confirm). Bundle ID, type identifier.
     public let setDefault: @Sendable (String, String) async throws -> Void
-    /// Makes LaunchServices forget an app (used by uninstall).
-    public let unregister: @Sendable (URL) -> Void
+    /// Makes LaunchServices forget an app (used by uninstall). Returns whether that worked.
+    public let unregister: @Sendable (URL) -> Bool
 
     public init(
         isLive: Bool = false,
@@ -25,7 +25,7 @@ public struct SystemHooks: Sendable {
         registeredHelper: @escaping @Sendable () -> URL?,
         wait: @escaping @Sendable (Double) -> Void,
         setDefault: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
-        unregister: @escaping @Sendable (URL) -> Void = { _ in }
+        unregister: @escaping @Sendable (URL) -> Bool = { _ in true }
     ) {
         self.unregister = unregister
         self.isLive = isLive
@@ -55,7 +55,9 @@ public struct SystemHooks: Sendable {
             p.arguments = ["-u", url.path]
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
-            try? p.run()
+            // Waiting on a process that never started can crash (review 2, L15).
+            do { try p.run() } catch { return false }
             p.waitUntilExit()
+            return p.terminationStatus == 0
         })
 }

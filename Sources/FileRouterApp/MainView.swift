@@ -39,7 +39,11 @@ struct MainView: View {
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                if let notice = model.helperNotice { HelperNoticeBar(text: notice) }
+                VStack(spacing: 0) {
+                    if let notice = model.helperNotice { HelperNoticeBar(notice: notice) }
+                    if model.clearedChoices != nil { ClearedChoicesBar() }
+                    if model.choicesWaitAfterUpdate { UpdatedBar() }
+                }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if model.hasPendingWork { PendingBar() }
@@ -58,13 +62,13 @@ struct MainView: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
             }
         }
-        .sheet(item: $model.flow) { flow in
+        .sheet(item: $model.flow, onDismiss: { model.sheetDismissed() }) { flow in
             switch flow {
             case .changes: ChangesSheet()
             case .addExtension(let groupID): AddExtensionSheet(groupID: groupID)
             case .guide: GuideSheet()
             case .history: HistorySheet()
-            case .quickChoose: QuickChooseSheet()
+            case .quickChoose(let target): QuickChooseSheet(target: target).id(target.id)
             }
         }
         .alert(
@@ -458,7 +462,7 @@ private struct Toolbar: ToolbarContent {
             } label: {
                 Label("Undo Last Apply", systemImage: "arrow.uturn.backward")
             }
-            .disabled(!model.canUndo)
+            .disabled(!model.canUndo || !model.canAct)
             .help("Undo the last change FileRouter applied")
 
             Button {
@@ -466,7 +470,7 @@ private struct Toolbar: ToolbarContent {
             } label: {
                 Label("History", systemImage: "clock.arrow.circlepath")
             }
-            .disabled(model.isBusy)
+            .disabled(!model.canAct)
             .help("Every change FileRouter made, with Undo Back to Here")
 
             Button {
@@ -474,7 +478,7 @@ private struct Toolbar: ToolbarContent {
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
-            .disabled(model.isLoading)
+            .disabled(model.isLoading || !model.canAct)
             .help("Read the current settings again")
 
             Menu {
@@ -483,10 +487,12 @@ private struct Toolbar: ToolbarContent {
                 Divider()
                 Button("Refresh File Icons…", systemImage: "arrow.triangle.2.circlepath") { model.refreshFinderIcons() }
                 Divider()
+                // Review 2, L1: each item has its own explanation.
                 Button("Stop Managing All Types…", systemImage: "arrow.counterclockwise") { model.stopManagingAll() }
+                    .help("Every type FileRouter manages goes back to how it was before FileRouter, and your choices are cleared. Types other apps changed since are left alone. You'll review it first.")
                 Divider()
                 Button("Uninstall FileRouter…", systemImage: "trash") { model.beginUninstall() }
-                    .help("Every type FileRouter manages goes back to how it was before FileRouter. Types other apps changed since are left alone. You'll review it first.")
+                    .help("Puts every type FileRouter manages back, makes macOS forget FileRouter Helper, then moves FileRouter to the Trash. You'll review it first.")
             } label: {
                 Label("More", systemImage: "ellipsis.circle")
             }
@@ -514,7 +520,7 @@ private struct FormatRow: View {
                 }
                 FormatStatusLine(format: format, group: group)
                     .help(model.formatHelp(format))
-                if let warning = format.warning {
+                if let warning = model.warning(for: format.ext) {
                     Label(warning, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -557,27 +563,32 @@ private struct FormatStatusLine: View {
             if model.isLoading && model.actual.isEmpty {
                 Text("Checking…").foregroundStyle(.secondary)
             } else {
-                switch model.status(ext: format.ext) {
+                let ext = format.ext
+                // FileRouter Helper is shown as the app files really go to (review 2, L7).
+                let nowName = { (now: String?) in now.map { model.name(for: model.realApp($0, ext: ext)) } ?? "no app" }
+                switch model.status(ext: ext) {
                 case .unmanaged(let now):
-                    Text(now.map { "Opens in \(model.name(for: $0))" } ?? "No app opens it yet")
+                    Text(now.map { _ in "Opens in \(nowName(now))" } ?? "No app opens it yet")
                         .foregroundStyle(.secondary)
                 case .matches(let chosen):
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                     Text("Opens in \(model.name(for: chosen))").foregroundStyle(.secondary)
                 case .pending(let now, let chosen):
                     Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(.tint)
-                    Text("Opens in \(now.map { model.name(for: $0) } ?? "no app") now")
+                    Text("Opens in \(nowName(now)) now")
                         .foregroundStyle(.secondary)
                     Image(systemName: "arrow.right").foregroundStyle(.tertiary)
-                    Text("\(model.name(for: chosen)) after you apply").foregroundStyle(.tint)
+                    Text(model.pendingText(ext: ext, chosen: chosen)).foregroundStyle(.tint)
                 case .releasing(let now):
                     Image(systemName: "circle.fill").font(.system(size: 6)).foregroundStyle(.tint)
-                    Text("Opens in \(now.map { model.name(for: $0) } ?? "no app") now").foregroundStyle(.secondary)
+                    Text("Opens in \(nowName(now)) now").foregroundStyle(.secondary)
                     Image(systemName: "arrow.right").foregroundStyle(.tertiary)
                     Text("back to how it was before FileRouter after you apply").foregroundStyle(.tint)
                 case .drift(let now, let chosen):
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text("Opens in \(now.map { model.name(for: $0) } ?? "no app"), not \(model.name(for: chosen))")
+                    Text(now?.lowercased() == chosen.lowercased()
+                        ? "Opens in \(model.name(for: chosen)) directly, not through FileRouter Helper"
+                        : "Opens in \(nowName(now)), not \(model.name(for: chosen))")
                         .foregroundStyle(.orange)
                 case .appMissing(let chosen):
                     Image(systemName: "questionmark.app.dashed").foregroundStyle(.orange)
@@ -687,18 +698,69 @@ private struct HelperStatusLine: View {
 
 // MARK: Helper notice
 
-/// After FileRouter was moved and set its helper up again (or couldn't).
+/// After FileRouter was moved and set its helper up again (or couldn't), or found it in another copy.
 private struct HelperNoticeBar: View {
     @Environment(AppModel.self) private var model
+    let notice: HelperNotice
+
+    var body: some View {
+        NoticeBar(symbol: "arrow.triangle.2.circlepath.circle.fill", text: notice.text) {
+            if notice.canTakeOver {
+                Button("Use This Copy") { model.repairHelperIfMoved(takeOver: true) }
+                    .disabled(!model.canAct)
+                Button("Keep the Other") { model.dismissHelperNotice() }
+            } else {
+                Button("OK") { model.dismissHelperNotice() }
+            }
+        }
+    }
+}
+
+/// FileRouter 1.3 may have cleared the choices while uninstalling (review 2, C2).
+private struct ClearedChoicesBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let when = model.clearedChoices.map { $0.record.date.formatted(date: .abbreviated, time: .shortened) } ?? ""
+        NoticeBar(
+            symbol: "arrow.uturn.backward.circle.fill",
+            text: "Your choices were cleared on \(when). If you didn't use Stop Managing All Types then, FileRouter 1.3 did it while uninstalling. Restoring them changes no file type until you apply."
+        ) {
+            Button("Restore Choices") { model.restoreClearedChoices() }
+                .disabled(!model.canAct)
+            Button("Keep Cleared") { model.dismissClearedChoices() }
+        }
+    }
+}
+
+/// After an upgrade or reinstall: types were put back, choices kept (review 2, M12, owner decision D2).
+private struct UpdatedBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        NoticeBar(
+            symbol: "sparkles",
+            text: "FileRouter was updated or reinstalled, so it put your file types back first. Your choices are kept. Apply them to set your file types again."
+        ) {
+            Button("Review and Apply…") { model.beginApply() }
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.canAct)
+        }
+    }
+}
+
+private struct NoticeBar<Buttons: View>: View {
+    let symbol: String
     let text: String
+    @ViewBuilder let buttons: Buttons
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundStyle(.tint)
+                Image(systemName: symbol).foregroundStyle(.tint)
                 Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
                 Spacer()
-                Button("OK") { model.dismissHelperNotice() }
+                buttons
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
@@ -737,10 +799,11 @@ private struct PendingBar: View {
                 }
                 Spacer()
                 Button("Discard") { model.discard() }
-                    .disabled(model.draft == model.saved)
+                    .disabled(model.draft == model.saved || !model.canAct)
                 Button("Review and Apply…") { model.beginApply() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!model.canAct)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)

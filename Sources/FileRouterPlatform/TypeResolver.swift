@@ -41,10 +41,18 @@ public enum TypeResolver {
         }
     }
 
-    /// Human label: ".py", "No extension", or the identifier.
-    public static func label(for key: HandlerKey) -> String {
-        if key == Desired.noExtensionKey { return "No extension" }
+    public static let noExtensionLabel = "Files without an extension"
+
+    /// The one label for a type everywhere (review 2, B11): "Files without an extension", the
+    /// extensions that led to it (".yml  .yaml"), ".py" from macOS, or the identifier.
+    public static func label(for key: HandlerKey, extensions: [String] = []) -> String {
+        if key == Desired.noExtensionKey { return noExtensionLabel }
+        let exts = extensions.filter { !$0.isEmpty }
+        if !exts.isEmpty { return exts.map { "." + $0 }.joined(separator: "  ") }
         if let ext = probeExtension(for: key), !ext.isEmpty { return "." + ext }
         return key.description
     }
+
+    /// Label for one extension ("" = files without an extension).
+    public static func label(ext: String) -> String { ext.isEmpty ? noExtensionLabel : "." + ext }
 }

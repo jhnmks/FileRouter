@@ -1,7 +1,7 @@
 import FileRouterCore
 import Foundation
 
-public enum JournalError: Error, CustomStringConvertible {
+public enum JournalError: FileRouterError {
     case unreadable(String)
 
     public var description: String {
@@ -108,6 +108,13 @@ public struct JournalStore: Sendable {
     public func update(_ id: UUID, _ change: (inout JournalRecord) -> Void) throws {
         var all = try loadAll()
         for i in all.records.indices where all.records[i].id == id { change(&all.records[i]) }
+        try saveAll(all)
+    }
+
+    /// One read and one write for several records (an undo of several changes).
+    public func updateAll(_ ids: Set<UUID>, _ change: (inout JournalRecord) -> Void) throws {
+        var all = try loadAll()
+        for i in all.records.indices where ids.contains(all.records[i].id) { change(&all.records[i]) }
         try saveAll(all)
     }
 

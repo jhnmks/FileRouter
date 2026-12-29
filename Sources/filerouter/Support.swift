@@ -2,7 +2,7 @@ import FileRouterCore
 import FileRouterPlatform
 import Foundation
 
-struct CLIError: Error, CustomStringConvertible {
+struct CLIError: FileRouterError {
     let description: String
     init(_ message: String) { description = message }
 }
@@ -18,7 +18,8 @@ struct Options {
         for a in args {
             switch a {
             case "--help", "-h": help = true
-            case "--yes", "-y" where allowsYes: yes = true
+            // `where` applies to one pattern only, so each needs its own.
+            case "--yes" where allowsYes, "-y" where allowsYes: yes = true
             case "--": continue
             default:
                 if a.hasPrefix("-") { throw CLIError("unknown option \(a)") }
@@ -31,6 +32,10 @@ struct Options {
                 : "expected \(range.lowerBound) to \(range.upperBound) arguments, got \(positional.count)")
         }
     }
+}
+
+extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
 }
 
 func heading(_ text: String) { print("\n== \(text)") }

@@ -46,15 +46,47 @@ public enum Sniffer {
         return Double(highControls) / Double(bytes.count) < legacyHighControlThreshold ? .text : .binary
     }
 
-    /// MPEG transport stream video: a 0x47 sync byte at the start of every 188-byte packet
-    /// (192 for Blu-ray M2TS, where each packet has a 4-byte prefix).
+    /// Fewest packets in a row that must start with the sync byte.
+    static let minSyncPackets = 5
+    /// Packets checked per candidate start (all of them must be in sync).
+    static let maxSyncPackets = 20
+    /// Share of printable ASCII above which a head counts as text, never as video.
+    static let textShareLimit = 0.9
+
+    /// MPEG transport stream video: a 0x47 sync byte every 188 bytes (192 for Blu-ray M2TS, where
+    /// each packet has a 4-byte prefix). A recording may start mid-packet, so the first sync byte
+    /// can be at any of the first 188 (192) positions (review 2, H8).
+    ///
+    /// Guards against text: at least `minSyncPackets` packets, every packet in the head up to
+    /// `maxSyncPackets` must be in sync, and a head that is almost all printable ASCII (TypeScript
+    /// with many `G`s) never counts. Not based on `classify`: streams that open with null packets
+    /// full of 0xFF can look like legacy 8-bit text to it.
     public static func isMPEGTransportStream(_ head: Data) -> Bool {
         let b = [UInt8](head.prefix(defaultLimit))
         func synced(start: Int, step: Int) -> Bool {
-            let positions = Array(stride(from: start, to: b.count, by: step).prefix(8))
-            return positions.count >= 3 && positions.allSatisfy { b[$0] == 0x47 }
+            let positions = Array(stride(from: start, to: b.count, by: step).prefix(maxSyncPackets))
+            return positions.count >= minSyncPackets && positions.allSatisfy { b[$0] == 0x47 }
         }
-        return synced(start: 0, step: 188) || synced(start: 4, step: 192)
+        var found = false
+        search: for step in [188, 192] {
+            for start in 0..<min(step, b.count) where synced(start: start, step: step) {
+                found = true
+                break search
+            }
+        }
+        return found && !isMostlyPrintableASCII(b)
+    }
+
+    /// Printable ASCII share, ignoring zero bytes (UTF-16) and 0x47 (`G`, also the sync byte).
+    /// A head with almost nothing else (only `G`s and zeros) counts as text too.
+    static func isMostlyPrintableASCII(_ b: [UInt8]) -> Bool {
+        var counted = 0, printable = 0
+        for byte in b where byte != 0 && byte != 0x47 {
+            counted += 1
+            if (0x20...0x7E).contains(byte) || byte == 0x09 || byte == 0x0A || byte == 0x0D { printable += 1 }
+        }
+        guard counted >= 32 else { return true }
+        return Double(printable) / Double(counted) >= textShareLimit
     }
 
     /// Formats that are binary even when their first bytes happen to be readable text.

@@ -27,17 +27,27 @@ public struct StatusContext: Sendable {
     public let actual: [String: String]
     public let helperBundleID: String
     public let missingApps: Set<String>
+    /// Types the plan leaves alone because their app (or the app FileRouter Helper would send them
+    /// to) isn't installed (review 2, M7).
+    public let frozen: Set<HandlerKey>
+    /// What FileRouter really applied: its ownership list. nil: assume the settings file was applied.
+    /// After an upgrade put every type back, the choices then show as "not applied yet" instead of
+    /// "taken over by another app" (review 2, M12).
+    public let applied: [HandlerKey: Ownership]?
     private let keyFor: @Sendable (String) -> HandlerKey?
 
     public init(
         draft: RouterConfig, saved: RouterConfig, actual: [String: String], helperBundleID: String,
-        missingApps: Set<String> = [], keyFor: @escaping @Sendable (String) -> HandlerKey?
+        missingApps: Set<String> = [], frozen: Set<HandlerKey> = [], applied: [HandlerKey: Ownership]? = nil,
+        keyFor: @escaping @Sendable (String) -> HandlerKey?
     ) {
         self.draft = draft
         self.saved = saved
         self.actual = actual
         self.helperBundleID = helperBundleID
         self.missingApps = Set(missingApps.map { $0.lowercased() })
+        self.frozen = frozen
+        self.applied = applied
         self.keyFor = keyFor
         draftDesired = Desired.build(draft, helperBundleID: helperBundleID, keyFor: keyFor)
         savedDesired = Desired.build(saved, helperBundleID: helperBundleID, keyFor: keyFor)
@@ -49,19 +59,17 @@ public struct StatusContext: Sendable {
         let now = actual[ext]
         guard let key = keyFor(ext) else { return .unmanaged(now: now) }
         let noExt = key == Desired.noExtensionKey
+        let managed = applied.map { $0[key] != nil } ?? (savedDesired.handlers[key] != nil)
         guard let wanted = draftDesired.handlers[key] else {
-            return savedDesired.handlers[key] != nil ? .releasing(now: now) : .unmanaged(now: now)
+            return managed ? .releasing(now: now) : .unmanaged(now: now)
         }
-        let applied = savedDesired.handlers[key]
+        let applied: String? = self.applied.map { $0[key]?.written.first?.roleAll } ?? savedDesired.handlers[key]
         let route = Catalog.smartRoutes[ext]
-        let viaHelper = wanted.caseInsensitiveCompare(helperBundleID) == .orderedSame
+        let viaHelper = Desired.isHelper(wanted, helperBundleID)
         // For files without an extension (and .ts) the type points at the helper; what changes is
         // the app it forwards to (audit H7).
-        let chosen: String = {
-            if noExt { return draft.helperEditor ?? "" }
-            if viaHelper, let route { return draft.groups[route.textGroup] ?? "" }
-            return wanted
-        }()
+        let chosen = viaHelper ? Desired.helperTarget(for: [ext], in: draft) ?? "" : wanted
+        if frozen.contains(key) { return .appMissing(chosen: chosen.isEmpty ? wanted : chosen) }
         if !viaHelper, missingApps.contains(wanted.lowercased()) { return .appMissing(chosen: wanted) }
         var editorChanged = noExt && draft.helperEditor?.lowercased() != saved.helperEditor?.lowercased()
         if viaHelper, let route {
@@ -73,7 +81,8 @@ public struct StatusContext: Sendable {
         }
         if now == wanted.lowercased() { return .matches(chosen: chosen) }
         // A new extension in a type that wasn't applied with it yet (audit M7).
-        if !(savedDesired.extensions[key] ?? []).contains(ext) { return .pending(now: now, chosen: chosen) }
+        let appliedExts = self.applied?[key]?.extensions.nilIfEmpty ?? savedDesired.extensions[key] ?? []
+        if !appliedExts.contains(ext) { return .pending(now: now, chosen: chosen) }
         return .drift(now: now, chosen: chosen)
     }
 }
@@ -152,7 +161,7 @@ public struct ChangeSummary: Sendable, Equatable {
     ) -> ChangeSummary {
         let written = change.after.first?.roleAll?.lowercased()
         // For files without an extension and .ts, the helper forwards: show where files end up.
-        let viaHelper = written == helperBundleID.lowercased()
+        let viaHelper = written.map { Desired.isHelper($0, helperBundleID) } ?? false
         let changing = extensions.first { actual[$0] != written } ?? extensions.first
         let from = changing.flatMap { actual[$0] }
         let kind: Kind
@@ -163,8 +172,13 @@ public struct ChangeSummary: Sendable, Equatable {
         } else {
             kind = .switchApp
         }
+        // Through the helper, show where files end up; nil there is macOS's plain-text app, never
+        // "FileRouter Helper" (review 2, L7).
         return ChangeSummary(
-            key: change.key, extensions: extensions, from: from,
-            to: viaHelper ? (helperEditor ?? written) : written, kind: kind)
+            key: change.key, extensions: extensions, from: from, to: viaHelper ? helperEditor : written, kind: kind)
     }
+}
+
+extension Array {
+    var nilIfEmpty: Self? { isEmpty ? nil : self }
 }

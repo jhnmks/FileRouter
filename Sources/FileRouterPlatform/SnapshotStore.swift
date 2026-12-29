@@ -8,7 +8,7 @@ public struct Snapshot: Sendable {
     public let entries: [HandlerEntry]
 }
 
-public enum SnapshotError: Error, CustomStringConvertible {
+public enum SnapshotError: FileRouterError {
     case readBackMismatch(id: String)
     case malformed(id: String)
     case notFound(id: String)

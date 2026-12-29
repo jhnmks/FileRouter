@@ -227,7 +227,7 @@ import Testing
         #expect(try box.entries() == [scheme])
     }
 
-    /// Roadmap 1: a moved app re-registers its helper, but only when files without an extension use it.
+    /// Roadmap 1: a moved app re-registers its helper, but only when a type uses it.
     @Test func movedAppReregistersHelperOnlyWhenInUse() throws {
         let box = try Sandbox()
         let helper = URL(fileURLWithPath: "/Applications/FileRouter.app/Contents/Helpers/FileRouter Helper.app")
@@ -236,7 +236,7 @@ import Testing
         #expect(engine.repairHelperIfMoved() == .notNeeded)
 
         try box.seed([scheme, HandlerEntry.make(Desired.noExtensionKey, roleAll: Identity.helperBundleID)])
-        #expect(engine.repairHelperIfMoved() == .reregistered(previous: nil))
+        #expect(engine.repairHelperIfMoved() == .reregistered(previous: nil, types: [Desired.noExtensionKey]))
         #expect(engine.helperStatus().isCurrent)
         #expect(engine.repairHelperIfMoved() == .notNeeded)
     }
@@ -249,8 +249,7 @@ import Testing
         let engine = box.engine()
         try ConfigStore(paths: box.paths).save(zedConfig)
         _ = try engine.apply(zedConfig)
-        let plan = try engine.plan(Engine.releasingAll(zedConfig))
-        let report = try engine.prepareUninstall(zedConfig, approved: plan, deleteData: false)
+        let report = try engine.prepareUninstall(approved: try engine.planRelease(), deleteData: false)
         #expect(try box.entries() == [scheme])
         #expect(report.keptConfig != nil)
         #expect(try ConfigStore(paths: box.paths).load() == zedConfig)
@@ -261,8 +260,7 @@ import Testing
         try box.seed([scheme])
         let engine = box.engine()
         _ = try engine.apply(zedConfig)
-        let plan = try engine.plan(Engine.releasingAll(zedConfig))
-        _ = try engine.prepareUninstall(zedConfig, approved: plan, deleteData: true)
+        _ = try engine.prepareUninstall(approved: try engine.planRelease(), deleteData: true)
         #expect(try box.entries() == [scheme])
         #expect(!FileManager.default.fileExists(atPath: box.paths.stateDirectory.path))
         #expect(try ConfigStore(paths: box.paths).readRaw() == nil)

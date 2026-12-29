@@ -7,7 +7,8 @@ public struct PlannedApply: Sendable {
     public let desired: DesiredState
     /// Types FileRouter wanted to release but another app changed since; left alone.
     public let skippedReleases: [HandlerKey]
-    /// Types left untouched because their chosen app isn't installed.
+    /// Types left untouched because their chosen app isn't installed (for .ts: the app FileRouter
+    /// Helper would send it to).
     public let frozen: [HandlerKey: String]
     public let ownershipBefore: [HandlerKey: Ownership]
     public let ownershipAfter: [HandlerKey: Ownership]
@@ -19,9 +20,9 @@ public struct PlannedApply: Sendable {
     /// What the last applied config asked for (labels for types being released).
     public let appliedDesired: DesiredState
 
-    public var needsHelper: Bool {
-        changes.contains { desired.handlers[$0.key]?.caseInsensitiveCompare(Identity.helperBundleID) == .orderedSame }
-    }
+    /// Changes that point a type at FileRouter Helper.
+    public var helperChanges: [Change] { changes.filter { Identity.isHelper(desired.handlers[$0.key]) } }
+    public var needsHelper: Bool { !helperChanges.isEmpty }
 
     /// Nothing to write and nothing to record. Extension labels alone (missing in ownership rebuilt
     /// from older history) don't count; they're saved with the next real apply.
@@ -48,20 +49,40 @@ public struct PlannedApply: Sendable {
     public func isRelease(_ key: HandlerKey) -> Bool { desired.handlers[key] == nil }
 }
 
+/// What a double-click opens after a change, for one extension.
 public struct Verification: Sendable, Identifiable {
     public let key: HandlerKey
     public let ext: String
-    /// The app that should open it, or nil for a release (it just must not be FileRouter's app any more).
+    /// The app that should open it, or nil when it goes back to macOS's choice.
     public let expected: String?
     /// For releases: the app FileRouter had set.
     public let previous: String?
     public let actual: String?
+    /// Puts back an earlier state (Not Set, undo, uninstall). What opens it then also depends on
+    /// macOS's own choice and on apps deleted since, so a different app is only a note. Success is
+    /// decided by the settings on disk (review 2, C1, M13).
+    public let restoring: Bool
 
-    public var ok: Bool {
-        if let expected { return actual == expected.lowercased() }
-        guard let previous else { return true }
-        return actual != previous.lowercased()
+    public init(key: HandlerKey, ext: String, expected: String?, previous: String?, actual: String?, restoring: Bool) {
+        self.key = key
+        self.ext = ext
+        self.expected = expected
+        self.previous = previous
+        self.actual = actual
+        self.restoring = restoring
     }
+
+    /// Opens as expected. Back to macOS's choice: anything but FileRouter Helper.
+    public var matches: Bool {
+        if let expected { return actual == expected.lowercased() }
+        return !Identity.isHelper(actual)
+    }
+
+    /// Counts as a failure only for apps the user just chose.
+    public var ok: Bool { restoring || matches }
+    /// Restored correctly on disk, but macOS opens something else (for example: the app it had
+    /// before was deleted).
+    public var isNote: Bool { restoring && !matches }
 
     public var id: String { "\(key)|\(ext)" }
 }
@@ -73,7 +94,12 @@ public struct ApplyReport: Sendable {
     public let verifications: [Verification]
     /// The settings file read back exactly as written.
     public let commitExact: Bool
+    /// Types left as they are because FileRouter Helper couldn't be set up (review 2, M9).
+    public var helperSkipped: [HandlerKey] = []
+    public var helperProblem: String?
+
     public var failures: [Verification] { verifications.filter { !$0.ok } }
+    public var notes: [Verification] { verifications.filter(\.isNote) }
     public var succeeded: Bool { commitExact && failures.isEmpty }
 }
 
@@ -86,13 +112,17 @@ public struct UndoPreview: Sendable {
 }
 
 public struct UndoReport: Sendable {
+    /// One change per type: from what it was to where it went back (review 2, M10).
     public let reverted: [Change]
     public let conflicts: [Conflict]
     /// Where edits made to the config after the apply were saved before it was put back.
     public let configBackup: URL?
     public let verifications: [Verification]
     public let commitExact: Bool
+    /// How many changes from the history were undone.
+    public var records = 1
     public var failures: [Verification] { verifications.filter { !$0.ok } }
+    public var notes: [Verification] { verifications.filter(\.isNote) }
 }
 
 public struct HelperStatus: Sendable {
@@ -101,12 +131,11 @@ public struct HelperStatus: Sendable {
 
     public var isCurrent: Bool {
         guard let embedded, let registered else { return false }
-        return embedded.resolvingSymlinksInPath().standardizedFileURL.path
-            == registered.resolvingSymlinksInPath().standardizedFileURL.path
+        return Engine.samePath(embedded, registered)
     }
 }
 
-public enum EngineError: Error, CustomStringConvertible {
+public enum EngineError: FileRouterError {
     case helperMissing
     case helperNotRegistered
     case nothingToUndo
@@ -114,6 +143,8 @@ public enum EngineError: Error, CustomStringConvertible {
     case changedSinceReview
     case forbidden(String, reason: String)
     case restartFailed(String)
+    /// An earlier apply or undo stopped midway (review 2, H1).
+    case unfinished(Date)
 
     public var description: String {
         switch self {
@@ -129,6 +160,15 @@ public enum EngineError: Error, CustomStringConvertible {
         case .forbidden(let what, let why): "Refused to set \(what): \(why) Nothing was written."
         case .restartFailed(let why):
             "The new settings are saved, but macOS's LaunchServices couldn't be restarted (\(why)). FileRouter will try again next time it opens."
+        case .unfinished(let date):
+            "A change from \(date.formatted(date: .abbreviated, time: .shortened)) didn't finish. Finish or undo it first: FileRouter offers both when it opens, or run `filerouter finish`."
+        }
+    }
+
+    var isHelperProblem: Bool {
+        switch self {
+        case .helperMissing, .helperNotRegistered: true
+        default: false
         }
     }
 }
@@ -140,13 +180,17 @@ public enum EngineError: Error, CustomStringConvertible {
 /// check, mark the record complete. A failure after the record is saved leaves it unfinished,
 /// so it can be finished or undone later (`pendingRecord`, `finishPending`).
 public struct Engine: Sendable {
-    public static let helperRegistrationWait: Double = 12
-    public static let verifyTimeout: Double = 15
-
     public let paths: Paths
     public let helperAppURL: URL?
     public let resolver: AppResolver
     public let hooks: SystemHooks
+
+    /// lsd saves a helper registration about 10 s after it's made.
+    public var helperRegistrationWait: Double = 12
+    /// How long to wait for apps the user chose to take effect.
+    public var verifyTimeout: Double = 15
+    /// How long to wait for types that went back to an earlier state; they're only notes.
+    public var restoreCheckTimeout: Double = 3
 
     public init(
         paths: Paths = Paths(), helperAppURL: URL?, resolver: @escaping AppResolver, hooks: SystemHooks = .live
@@ -157,15 +201,21 @@ public struct Engine: Sendable {
         self.hooks = hooks
     }
 
-    private var store: HandlerStore { HandlerStore(paths: paths) }
-    private var snapshots: SnapshotStore { SnapshotStore(paths: paths) }
-    private var journal: JournalStore { JournalStore(paths: paths) }
-    private var configs: ConfigStore { ConfigStore(paths: paths) }
-    private var owners: OwnershipStore { OwnershipStore(paths: paths) }
+    var store: HandlerStore { HandlerStore(paths: paths) }
+    var snapshots: SnapshotStore { SnapshotStore(paths: paths) }
+    var journal: JournalStore { JournalStore(paths: paths) }
+    var configs: ConfigStore { ConfigStore(paths: paths) }
+    var owners: OwnershipStore { OwnershipStore(paths: paths) }
 
     /// A test folder with live hooks would restart the real lsd and register real apps.
-    private func checkSafe() throws {
-        if !paths.isSystem && hooks.isLive { throw EngineError.unsafeTestSetup }
+    var isTestFolderWithLiveHooks: Bool { !paths.isSystem && hooks.isLive }
+
+    func checkSafe() throws {
+        if isTestFolderWithLiveHooks { throw EngineError.unsafeTestSetup }
+    }
+
+    static func samePath(_ a: URL, _ b: URL) -> Bool {
+        a.resolvingSymlinksInPath().standardizedFileURL.path == b.resolvingSymlinksInPath().standardizedFileURL.path
     }
 
     // MARK: Reading
@@ -187,12 +237,15 @@ public struct Engine: Sendable {
 
     public func ownership() throws -> [HandlerKey: Ownership] { try owners.load() }
 
+    /// Types whose settings send files to FileRouter Helper right now.
+    public func typesUsingHelper() throws -> [HandlerKey] { Identity.keysUsingHelper(try store.readFromDisk()) }
+
     public func desired(_ config: RouterConfig) -> DesiredState {
         Desired.build(config, helperBundleID: Identity.helperBundleID, keyFor: TypeResolver.key(for:))
     }
 
     /// The config as it was last applied, or nil if FileRouter hasn't recorded one yet.
-    private func appliedConfig() throws -> Data? {
+    func appliedConfig() throws -> Data? {
         do {
             return try Data(contentsOf: paths.appliedConfigFile)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
@@ -200,7 +253,7 @@ public struct Engine: Sendable {
         }
     }
 
-    private func writeAppliedConfig(_ data: Data?) throws {
+    func writeAppliedConfig(_ data: Data?) throws {
         if let data {
             try FileManager.default.createDirectory(at: paths.stateDirectory, withIntermediateDirectories: true)
             try data.write(to: paths.appliedConfigFile, options: .atomic)
@@ -226,17 +279,43 @@ public struct Engine: Sendable {
             let apps = Set(configs.flatMap { Array($0.groups.values) + Array($0.overrides.values) })
             for app in apps { installed[app.lowercased()] = LaunchServicesControl.appURL(bundleID: app) != nil }
         }
+        let ownership = try owners.load()
+        let configFile = try self.configs.readRaw()
+        var applied = try appliedConfig()
+        // FileRouter 1.3 left the emptied choices here after an uninstall that put the settings
+        // file back. Nothing is applied after an uninstall, so read it as "nothing recorded" (review 2, H2).
+        if ownership.isEmpty, let a = applied, a != configFile, let last = try journal.lastActive(),
+            Self.isReleaseEverything(last), last.configAfter == a
+        {
+            applied = nil
+        }
         return Inputs(
-            current: try store.readFromDisk(), ownership: try owners.load(), configFile: try self.configs.readRaw(),
-            appliedConfig: try appliedConfig(), installed: installed)
+            current: try store.readFromDisk(), ownership: ownership, configFile: configFile, appliedConfig: applied,
+            installed: installed)
     }
 
-    /// Types whose chosen app isn't installed are left exactly as they are.
-    private func missingApps(_ desired: DesiredState, _ installed: [String: Bool]) -> [HandlerKey: String] {
+    /// An apply that only put types back and left no choices (Stop Managing All, or 1.3's uninstall).
+    static func isReleaseEverything(_ record: JournalRecord) -> Bool {
+        guard record.note == "apply", record.isComplete, let after = record.configAfter,
+            let config = try? ConfigStore.decode(after)
+        else { return false }
+        return !config.hasChoices && (record.ownershipAfter ?? []).allSatisfy { $0.value == nil }
+    }
+
+    /// Types whose chosen app isn't installed are left exactly as they are. For a type that goes
+    /// through FileRouter Helper, that's the app the helper sends it to (review 2, M7).
+    private func missingApps(_ config: RouterConfig, _ desired: DesiredState, _ installed: [String: Bool])
+        -> [HandlerKey: String]
+    {
         var out: [HandlerKey: String] = [:]
         for (key, app) in desired.handlers where key != Desired.noExtensionKey {
+            var target = app
+            if Identity.isHelper(app) {
+                guard let forwarded = Desired.helperTarget(for: desired.extensions[key] ?? [], in: config) else { continue }
+                target = forwarded
+            }
             // Apps not in the map were just picked in the window, so they exist.
-            if installed[app.lowercased()] == false { out[key] = app }
+            if installed[target.lowercased()] == false { out[key] = target }
         }
         return out
     }
@@ -251,12 +330,14 @@ public struct Engine: Sendable {
         return try plan(config, inputs: inputs)
     }
 
-    /// Pure: no disk access.
-    public func plan(_ config: RouterConfig, inputs: Inputs) throws -> PlannedApply {
+    /// Pure: no disk access. `holding` keys are left as they are (helper types when the helper
+    /// can't be set up).
+    public func plan(_ config: RouterConfig, inputs: Inputs, holding: Set<HandlerKey> = []) throws -> PlannedApply {
         let current = inputs.current
         let desired = desired(config)
         let ownership = inputs.ownership
-        let frozen = missingApps(desired, inputs.installed)
+        var frozen = missingApps(config, desired, inputs.installed)
+        for key in holding where frozen[key] == nil { frozen[key] = desired.handlers[key] ?? Identity.helperBundleID }
         let result = Desired.changes(
             current: current, desired: desired, ownership: ownership, frozen: Set(frozen.keys))
         var after = Desired.ownershipAfter(ownership, current: current, desired: desired, frozen: Set(frozen.keys))
@@ -267,6 +348,7 @@ public struct Engine: Sendable {
         let old = before.flatMap { try? ConfigStore.decode($0) }
         let choicesChanged: Bool = {
             guard let before else { return config != RouterConfig() || fileBytes != nil }
+            // Same choices in different formatting is not a change (review 2, L9).
             guard let old else { return before != configAfter }
             return old != config
         }()
@@ -285,6 +367,8 @@ public struct Engine: Sendable {
         try checkSafe()
         let lock = try WriteLock(paths: paths)
         defer { withExtendedLifetime(lock) {} }
+        // A new apply on top of an unfinished one mixes up what FileRouter owns (review 2, H1).
+        if let pending = try pendingRecord() { throw EngineError.unfinished(pending.date) }
 
         var planned = try plan(config)
         if let approved, !planned.matches(approved) { throw EngineError.changedSinceReview }
@@ -293,11 +377,22 @@ public struct Engine: Sendable {
             return ApplyReport(snapshotID: nil, changes: [], skippedReleases: [], verifications: [], commitExact: true)
         }
 
-        if planned.needsHelper, try ensureHelperRegistered(progress) {
-            // Something may have changed during the wait.
-            let again = try plan(config)
-            guard again.matches(planned) else { throw EngineError.changedSinceReview }
-            planned = again
+        var helperSkipped: [HandlerKey] = []
+        var helperProblem: String?
+        if planned.needsHelper {
+            do {
+                if try ensureHelperRegistered(progress) {
+                    // Something may have changed during the wait.
+                    let again = try plan(config)
+                    guard again.matches(planned) else { throw EngineError.changedSinceReview }
+                    planned = again
+                }
+            } catch let error as EngineError where error.isHelperProblem {
+                // Only the helper's types wait; everything else is applied (review 2, M9).
+                helperSkipped = planned.helperChanges.map(\.key)
+                helperProblem = error.description
+                planned = try plan(config, inputs: try loadInputs(for: [config]), holding: Set(helperSkipped))
+            }
         }
 
         var snapshotID: String?
@@ -319,12 +414,13 @@ public struct Engine: Sendable {
         let result = try complete(record, fresh: true, progress: progress)
         return ApplyReport(
             snapshotID: snapshotID, changes: planned.changes, skippedReleases: planned.skippedReleases,
-            verifications: result.verifications, commitExact: result.exact)
+            verifications: result.verifications, commitExact: result.exact, helperSkipped: helperSkipped,
+            helperProblem: helperProblem)
     }
 
     /// Writes what's still missing for `record`, saves config and ownership, restarts lsd and
     /// marks it complete. On a retry (`fresh == false`) a config edited since isn't overwritten.
-    private func complete(_ record: JournalRecord, fresh: Bool, progress: @Sendable (String) -> Void) throws
+    func complete(_ record: JournalRecord, fresh: Bool, progress: @Sendable (String) -> Void) throws
         -> (verifications: [Verification], exact: Bool)
     {
         var attempted = false
@@ -342,17 +438,23 @@ public struct Engine: Sendable {
             if !remaining.isEmpty {
                 progress("Writing settings…")
                 attempted = true
+                // Saved before writing: if the write lands and FileRouter stops right after, the
+                // restart is still owed.
+                try journal.update(record.id) { $0.needsRestart = true }
                 exact = try Committer(store: store).commit(remaining).isExact
             }
-            try journal.update(record.id) {
-                $0.state = .written
-                if attempted { $0.needsRestart = true }
-            }
+            try journal.update(record.id) { $0.state = .written }
             let now = try configs.readRaw()
             if let after = record.configAfter, now != after, fresh || now == record.configBefore {
                 try configs.write(after)
             }
-            try writeAppliedConfig(record.configAfter)
+            if let after = record.configAfter {
+                try writeAppliedConfig(after)
+            } else if record.isUninstall {
+                // Nothing is applied after an uninstall. Other records without a config (a snapshot
+                // restore) leave the last applied one alone (review 2, L13).
+                try writeAppliedConfig(nil)
+            }
             var map = try owners.load()
             for slot in record.ownershipAfter ?? [] { map[slot.key] = slot.value }
             try owners.save(map)
@@ -373,11 +475,14 @@ public struct Engine: Sendable {
         if let failure { throw failure }
         try journal.update(record.id) { $0.state = .complete }
         progress("Checking the result…")
-        let checks = restart ? verify(record.changes, extensions: extensionMap(record)) : []
+        // Types that go back to how they were are only notes; apps the user chose must open.
+        let released = Set((record.ownershipAfter ?? []).filter { $0.value == nil }.map(\.key))
+        let restoring = record.isUninstall ? Set(record.changes.map(\.key)) : released
+        let checks = restart ? verify(record.changes, extensions: extensionMap(record), restoring: restoring) : []
         return (checks, exact)
     }
 
-    private func extensionMap(_ record: JournalRecord) -> [HandlerKey: [String]] {
+    func extensionMap(_ record: JournalRecord) -> [HandlerKey: [String]] {
         var map: [HandlerKey: [String]] = [:]
         for slot in (record.ownershipBefore ?? []) + (record.ownershipAfter ?? []) {
             if let e = slot.value?.extensions, !e.isEmpty { map[slot.key] = e }
@@ -397,9 +502,11 @@ public struct Engine: Sendable {
         }
     }
 
+    // MARK: FileRouter Helper
+
     /// Registers the helper inside this app if LaunchServices doesn't already point at it.
     /// lsd saves registrations about 10 s later, so wait before restarting it, then check again.
-    private func ensureHelperRegistered(_ progress: @Sendable (String) -> Void) throws -> Bool {
+    func ensureHelperRegistered(_ progress: @Sendable (String) -> Void) throws -> Bool {
         guard let helper = helperAppURL, FileManager.default.fileExists(atPath: helper.path) else {
             throw EngineError.helperMissing
         }
@@ -408,42 +515,71 @@ public struct Engine: Sendable {
         guard Self.isLastingLocation(helper) else { throw EngineError.helperNotRegistered }
         progress("Registering FileRouter Helper (about 12 seconds)…")
         guard hooks.registerHelper(helper) else { throw EngineError.helperNotRegistered }
-        hooks.wait(Self.helperRegistrationWait)
+        hooks.wait(helperRegistrationWait)
         guard helperStatus().isCurrent else { throw EngineError.helperNotRegistered }
         return true
     }
 
     public enum HelperRepair: Sendable, Equatable {
-        /// Nothing to do: files without an extension don't use the helper, or it's registered here.
+        /// Nothing to do: no type uses the helper, or macOS already uses the one in this copy.
         case notNeeded
         /// Registered the helper inside this copy. `previous` is where macOS had it before.
-        case reregistered(previous: URL?)
+        case reregistered(previous: URL?, types: [HandlerKey])
+        /// macOS uses the helper in another copy of FileRouter that is still there. Taking it over
+        /// needs the user's OK (owner decision D5, review 2, H6). `app` is that copy.
+        case otherCopy(app: URL, types: [HandlerKey])
         /// The helper is in use but this copy can't take over (temporary location, or macOS refused).
-        case failed(String)
+        case failed(String, types: [HandlerKey])
+    }
+
+    /// The FileRouter.app around a helper (…/FileRouter.app/Contents/Helpers/FileRouter Helper.app).
+    public static func appBundle(containing helper: URL) -> URL {
+        helper.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     }
 
     /// If FileRouter was moved, macOS still knows the helper at the old place, which may be gone.
-    /// Registering the helper inside this copy fixes "files without an extension" again. No
-    /// settings are written, so no lock, snapshot or lsd restart is needed.
-    public func repairHelperIfMoved() -> HelperRepair {
+    /// Registering the helper inside this copy makes every type that uses it work again (files
+    /// without an extension, .ts). No settings are written, so no lock, snapshot or lsd restart
+    /// is needed. Another copy that is still there is only replaced with `takeOver` (D5).
+    public func repairHelperIfMoved(takeOver: Bool = false) -> HelperRepair {
         let status = helperStatus()
-        guard !status.isCurrent, let helper = helperAppURL else { return .notNeeded }
-        let inUse = ((try? store.readFromDisk()) ?? []).contains {
-            $0.key == Desired.noExtensionKey && $0.roleAll?.lowercased() == Identity.helperBundleID
+        guard !status.isCurrent, let helper = helperAppURL, !isTestFolderWithLiveHooks else { return .notNeeded }
+        let types = Identity.keysUsingHelper((try? store.readFromDisk()) ?? [])
+        guard !types.isEmpty else { return .notNeeded }
+        if !takeOver, let registered = status.registered, FileManager.default.fileExists(atPath: registered.path),
+            Self.isLastingLocation(registered)
+        {
+            return .otherCopy(app: Self.appBundle(containing: registered), types: types)
         }
-        guard inUse else { return .notNeeded }
-        guard !(!paths.isSystem && hooks.isLive) else { return .notNeeded }
         guard Self.isLastingLocation(helper) else {
-            return .failed("FileRouter is running from a temporary location. Move it to your Applications folder and open it from there.")
+            return .failed(
+                "FileRouter is running from a temporary location. Move it to your Applications folder and open it from there.",
+                types: types)
         }
-        guard hooks.registerHelper(helper) else { return .failed("macOS didn't accept FileRouter Helper.") }
-        return .reregistered(previous: status.registered)
+        guard hooks.registerHelper(helper) else { return .failed("macOS didn't accept FileRouter Helper.", types: types) }
+        hooks.wait(helperRegistrationWait)
+        // "Accepted" isn't enough: macOS must now find the helper in this copy.
+        guard helperStatus().isCurrent else {
+            return .failed("macOS accepted FileRouter Helper but still uses another copy.", types: types)
+        }
+        return .reregistered(previous: status.registered, types: types)
     }
 
-    /// A place the app can stay: not a translocated copy, not a read-only disk image, not a temporary folder.
+    /// A place the app can stay: not a translocated copy, not a read-only disk image, not a
+    /// temporary folder, not the Trash (review 2, H6).
     public static func isLastingLocation(_ url: URL) -> Bool {
-        let path = url.resolvingSymlinksInPath().path
-        if path.contains("/AppTranslocation/") || path.hasPrefix("/private/var/folders/") { return false }
+        func normalized(_ path: String) -> String {
+            // Foundation drops "/private" when it resolves links, so compare without it on both sides.
+            path.hasPrefix("/private/") ? String(path.dropFirst("/private".count)) : path
+        }
+        let path = normalized(url.resolvingSymlinksInPath().standardizedFileURL.path)
+        let temporary = ["/tmp/", "/var/tmp/", "/var/folders/", normalized(NSTemporaryDirectory())]
+        if temporary.contains(where: { !$0.isEmpty && path.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }) {
+            return false
+        }
+        if path.contains("/AppTranslocation/") || path.contains("/.Trash/") || path.contains("/.Trashes/") {
+            return false
+        }
         if path.hasPrefix("/Volumes/"),
             (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
         {
@@ -452,10 +588,13 @@ public struct Engine: Sendable {
         return true
     }
 
-    /// Polls until every extension of every changed key opens as expected, up to 15 s.
-    /// Set keys must open with their app; released keys must no longer open with FileRouter's app.
-    private func verify(_ changes: [Change], extensions: [HandlerKey: [String]]) -> [Verification] {
-        struct Item { let key: HandlerKey; let ext: String; let expected: String?; let previous: String?; let probe: URL }
+    // MARK: Checking
+
+    /// Polls until every extension of every changed key opens as expected. Apps the user chose get
+    /// up to `verifyTimeout`; types going back to an earlier state (`restoring`) only
+    /// `restoreCheckTimeout`, because they're notes, not failures.
+    func verify(_ changes: [Change], extensions: [HandlerKey: [String]], restoring: Set<HandlerKey>) -> [Verification] {
+        struct Item { let check: Verification; let probe: URL }
         let items: [Item] = changes.flatMap { change -> [Item] in
             let expected = change.after.first?.roleAll
             let previous = expected == nil ? change.before.first?.roleAll : nil
@@ -463,12 +602,18 @@ public struct Engine: Sendable {
             let exts = extensions[change.key] ?? TypeResolver.probeExtension(for: change.key).map { [$0] } ?? []
             return exts.compactMap { ext in
                 (try? Probes.url(for: ext)).map {
-                    Item(key: change.key, ext: ext, expected: expected, previous: previous, probe: $0)
+                    Item(
+                        check: Verification(
+                            key: change.key, ext: ext, expected: expected, previous: previous, actual: nil,
+                            restoring: restoring.contains(change.key)),
+                        probe: $0)
                 }
             }
         }
-        func ok(_ item: Item, _ actual: String?) -> Bool {
-            Verification(key: item.key, ext: item.ext, expected: item.expected, previous: item.previous, actual: actual).ok
+        func with(_ item: Item, _ actual: String?) -> Verification {
+            let c = item.check
+            return Verification(
+                key: c.key, ext: c.ext, expected: c.expected, previous: c.previous, actual: actual, restoring: c.restoring)
         }
         var actual: [String: String?] = [:]
         var remaining = items
@@ -476,15 +621,13 @@ public struct Engine: Sendable {
         while !remaining.isEmpty {
             let results = resolver(remaining.map(\.probe))
             for (i, item) in remaining.enumerated() { actual[item.probe.path] = i < results.count ? results[i] : nil }
-            remaining = remaining.filter { !ok($0, actual[$0.probe.path] ?? nil) }
-            if remaining.isEmpty || Date().timeIntervalSince(start) >= Self.verifyTimeout { break }
+            remaining = remaining.filter { !with($0, actual[$0.probe.path] ?? nil).matches }
+            let elapsed = Date().timeIntervalSince(start)
+            if remaining.isEmpty || elapsed >= verifyTimeout { break }
+            if elapsed >= restoreCheckTimeout && remaining.allSatisfy(\.check.restoring) { break }
             hooks.wait(0.5)
         }
-        return items.map {
-            Verification(
-                key: $0.key, ext: $0.ext, expected: $0.expected, previous: $0.previous,
-                actual: actual[$0.probe.path] ?? nil)
-        }
+        return items.map { with($0, actual[$0.probe.path] ?? nil) }
     }
 
     // MARK: Unfinished work
@@ -499,78 +642,21 @@ public struct Engine: Sendable {
         case undone(UndoReport)
     }
 
-    /// Finishes the unfinished record: completes the apply, or completes the undo that started.
+    /// Finishes the unfinished record: completes the apply, or completes the undo that started
+    /// (with every change undone together with it).
     public func finishPending(progress: @Sendable (String) -> Void = { _ in }) throws -> Finished? {
         try checkSafe()
         let lock = try WriteLock(paths: paths)
         defer { withExtendedLifetime(lock) {} }
         guard let record = try pendingRecord() else { return nil }
         if record.undoStartedAt != nil {
-            return .undone(try undoLocked(record, progress: progress))
+            let group = try journal.load().filter { $0.undoStartedAt != nil && !$0.isUndone }.reversed()
+            return .undone(try undoLocked(Array(group), progress: progress))
         }
         let result = try complete(record, fresh: false, progress: progress)
         return .applied(ApplyReport(
             snapshotID: record.snapshotID, changes: record.changes, skippedReleases: [],
             verifications: result.verifications, commitExact: result.exact))
-    }
-
-    // MARK: Uninstall
-
-    /// The config with nothing chosen: applying it releases every type FileRouter manages.
-    public static func releasingAll(_ config: RouterConfig) -> RouterConfig {
-        var c = config
-        c.groups = [:]
-        c.overrides = [:]
-        c.excluded = []
-        return c
-    }
-
-    public struct UninstallReport: Sendable {
-        public let apply: ApplyReport
-        /// Where the settings file was kept (nil if deleted or there was none).
-        public let keptConfig: URL?
-    }
-
-    public enum UninstallError: Error, CustomStringConvertible {
-        case notReleased([String])
-
-        public var description: String {
-            switch self {
-            case .notReleased(let labels):
-                "\(labels.joined(separator: ", ")) didn't go back to how they were before FileRouter, so FileRouter wasn't removed. Try again, or use Undo."
-            }
-        }
-    }
-
-    /// Safety rule 9: release every managed type before the helper goes away, then make
-    /// LaunchServices forget the helper. Stops (removing nothing) if anything still points at it.
-    /// `approved` is the release plan the user reviewed. The app moves itself to the Trash afterwards.
-    public func prepareUninstall(
-        _ config: RouterConfig, approved: PlannedApply, deleteData: Bool,
-        progress: @Sendable (String) -> Void = { _ in }
-    ) throws -> UninstallReport {
-        let originalConfig = try configs.readRaw()
-        let report = try apply(Self.releasingAll(config), approved: approved, progress: progress)
-        let failed = report.failures.map { $0.ext.isEmpty ? "Files without an extension" : ".\($0.ext)" }
-        guard report.commitExact, failed.isEmpty else { throw UninstallError.notReleased(failed) }
-        // Nothing may still send files to the helper once it's gone.
-        let stillOurs = try store.readFromDisk().filter { $0.roles.values.contains(Identity.helperBundleID) }
-        guard stillOurs.isEmpty else {
-            throw UninstallError.notReleased(stillOurs.compactMap(\.key).map(TypeResolver.label(for:)))
-        }
-        if let helper = helperAppURL { hooks.unregister(helper) }
-
-        if deleteData {
-            let fm = FileManager.default
-            if fm.fileExists(atPath: paths.stateDirectory.path) { try fm.removeItem(at: paths.stateDirectory) }
-            try configs.restore(nil)
-            let dir = paths.configFile.deletingLastPathComponent()
-            if (try? fm.contentsOfDirectory(atPath: dir.path))?.isEmpty == true { try? fm.removeItem(at: dir) }
-            return UninstallReport(apply: report, keptConfig: nil)
-        }
-        // Keep the user's choices, so reinstalling shows them ready to apply again.
-        if let originalConfig { try configs.write(originalConfig) }
-        return UninstallReport(apply: report, keptConfig: originalConfig == nil ? nil : paths.configFile)
     }
 
     // MARK: Ask macOS
@@ -599,6 +685,7 @@ public struct Engine: Sendable {
         try checkSafe()
         let lock = try WriteLock(paths: paths)
         defer { withExtendedLifetime(lock) {} }
+        if let pending = try pendingRecord() { throw EngineError.unfinished(pending.date) }
         let keys = wanted.keys.filter(Self.canAskMacOS).sorted()
         guard !keys.isEmpty else { return [] }
         let before = try store.readFromDisk()
@@ -660,8 +747,12 @@ public struct Engine: Sendable {
             let a = Planner.matches(key, in: current), b = Planner.matches(key, in: target.entries)
             return a == b ? nil : Change(key: key, before: a, after: b)
         }
+        // A restore doesn't change what FileRouter owns. Recording that lets an undo put the same
+        // list back instead of rebuilding it from the shortened history (review 2, L14).
+        let owned = try owners.load().sorted { $0.key < $1.key }.map { OwnershipSlot(key: $0.key, value: $0.value) }
         let record = JournalRecord(
-            snapshotID: snap.id, note: "restore \(id)", changes: changes, state: .written)
+            snapshotID: snap.id, note: "restore \(id)", changes: changes, ownershipBefore: owned,
+            ownershipAfter: owned, state: .written)
         try journal.append(record)
         try journal.update(record.id) { $0.needsRestart = true }
         try store.write(target.entries)
@@ -673,128 +764,5 @@ public struct Engine: Sendable {
             $0.state = .complete
         }
         return CommitResult(missing: diff.onlyInA, unexpected: diff.onlyInB)
-    }
-
-    // MARK: Undo
-
-    public func undoPreview() throws -> UndoPreview? {
-        guard let record = try journal.lastActive() else { return nil }
-        let before = record.configBefore.flatMap { try? ConfigStore.decode($0) }
-        let now = (try? configs.readRaw())?.flatMap { try? ConfigStore.decode($0) }
-        return UndoPreview(
-            record: record, plan: Undo.plan(reverting: record.changes, current: try store.readFromDisk()),
-            configBefore: record.hadConfig == true ? before : (record.hadConfig == false ? RouterConfig() : nil),
-            configNow: now)
-    }
-
-    /// Every record, newest first: applies, Ask macOS and restores, undone or not.
-    public func history() throws -> [JournalRecord] { try journal.load().reversed() }
-
-    /// The records "Undo Back to Here" would reverse: `id` and everything newer that isn't undone,
-    /// newest first. Empty if `id` is already undone.
-    public func recordsToUndo(backTo id: UUID) throws -> [JournalRecord] {
-        let active = try journal.load().filter { !$0.isUndone }
-        guard let index = active.firstIndex(where: { $0.id == id }) else { return [] }
-        return active[index...].reversed()
-    }
-
-    /// Reverses `id` and every newer change, newest first, one at a time under one lock. `shown` is
-    /// the list the user confirmed; if it changed, nothing is written. Stops at the first failure
-    /// (the changes undone so far stay undone and each failed undo can be retried).
-    public func undoBack(
-        to id: UUID, shown: [UUID], progress: @Sendable (String) -> Void = { _ in }
-    ) throws -> UndoReport {
-        try checkSafe()
-        let lock = try WriteLock(paths: paths)
-        defer { withExtendedLifetime(lock) {} }
-        let records = try recordsToUndo(backTo: id)
-        guard !records.isEmpty else { throw EngineError.nothingToUndo }
-        guard records.map(\.id) == shown else { throw EngineError.changedSinceReview }
-        var reverted: [Change] = [], conflicts: [Conflict] = [], checks: [Verification] = []
-        var backup: URL?
-        var exact = true
-        for (i, record) in records.enumerated() {
-            progress("Undoing change \(i + 1) of \(records.count)…")
-            let r = try undoLocked(record, progress: { _ in })
-            reverted += r.reverted
-            conflicts += r.conflicts
-            checks += r.verifications
-            backup = r.configBackup ?? backup
-            exact = exact && r.commitExact
-        }
-        return UndoReport(
-            reverted: reverted, conflicts: conflicts, configBackup: backup, verifications: checks, commitExact: exact)
-    }
-
-    /// Reverses the newest record. `recordID` is the one the user reviewed; if a newer one exists,
-    /// nothing is written. Keys something else changed since are left alone and reported.
-    public func undo(recordID: UUID? = nil, progress: @Sendable (String) -> Void = { _ in }) throws -> UndoReport {
-        try checkSafe()
-        let lock = try WriteLock(paths: paths)
-        defer { withExtendedLifetime(lock) {} }
-        guard let record = try journal.lastActive() else { throw EngineError.nothingToUndo }
-        if let recordID, recordID != record.id { throw EngineError.changedSinceReview }
-        return try undoLocked(record, progress: progress)
-    }
-
-    /// The record is marked undone only at the very end, so a failed undo can be retried on the
-    /// same record.
-    private func undoLocked(_ record: JournalRecord, progress: @Sendable (String) -> Void) throws -> UndoReport {
-        let current = try store.readFromDisk()
-        let plan = Undo.plan(reverting: record.changes, current: current)
-        if !plan.changes.isEmpty {
-            progress("Saving a snapshot…")
-            try snapshots.save(current, note: "before undo")
-        }
-        try journal.update(record.id) { $0.undoStartedAt = $0.undoStartedAt ?? Date() }
-
-        var attempted = false
-        var exact = true
-        var backup: URL?
-        var failure: Error?
-        do {
-            if !plan.changes.isEmpty {
-                progress("Writing settings…")
-                attempted = true
-                exact = try Committer(store: store).commit(plan.changes).isExact
-            }
-            if let had = record.hadConfig {
-                let target = had ? record.configBefore : nil
-                let now = try configs.readRaw()
-                if now != target {
-                    // Edits made after the apply are kept in a backup before the file is put back.
-                    if let now, now != record.configAfter { backup = try configs.backupCopy(now) }
-                    try configs.restore(target)
-                }
-                try writeAppliedConfig(target)
-            }
-            if let before = record.ownershipBefore {
-                var map = try owners.load()
-                let skipped = Set(plan.conflicts.map(\.key))
-                for slot in before where !skipped.contains(slot.key) { map[slot.key] = slot.value }
-                try owners.save(map)
-            }
-        } catch {
-            failure = error
-        }
-        if attempted || record.needsRestart == true {
-            do {
-                progress("Restarting LaunchServices…")
-                try hooks.restartLSD()
-            } catch {
-                if failure == nil { failure = EngineError.restartFailed(String(describing: error)) }
-            }
-        }
-        if let failure { throw failure }
-
-        let checks = attempted ? verify(plan.changes, extensions: extensionMap(record)) : []
-        try journal.markUndone(record.id)
-        // Records from before 1.2 have no ownership slots: rebuild ownership from the history.
-        if record.ownershipBefore == nil, FileManager.default.fileExists(atPath: paths.ownershipFile.path) {
-            try FileManager.default.removeItem(at: paths.ownershipFile)
-        }
-        return UndoReport(
-            reverted: plan.changes, conflicts: plan.conflicts, configBackup: backup, verifications: checks,
-            commitExact: exact)
     }
 }

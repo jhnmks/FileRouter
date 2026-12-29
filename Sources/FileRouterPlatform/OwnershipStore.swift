@@ -1,7 +1,7 @@
 import FileRouterCore
 import Foundation
 
-public enum OwnershipError: Error, CustomStringConvertible {
+public enum OwnershipError: FileRouterError {
     case unreadable(String)
     case initialSnapshotMissing
 

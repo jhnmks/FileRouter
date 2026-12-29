@@ -11,8 +11,15 @@ final class Sandbox: @unchecked Sendable {
     private let lock = NSLock()
     private var _restarts = 0
     private var _registered: URL?
+    private var _unregistered: [URL] = []
     /// Make the next lsd restart fail.
     var failRestart = false
+    /// Registering the helper is accepted, but macOS keeps the old one (review 2, H6).
+    var registrationHasNoEffect = false
+    /// What a double-click opens when there is no entry ("macOS's choice").
+    var macOSDefault = "com.apple.textedit"
+    /// Apps that were deleted: a double-click falls back to `macOSDefault`.
+    var deletedApps: Set<String> = []
 
     init() throws {
         home = FileManager.default.temporaryDirectory.appending(path: "filerouter-test-\(UUID().uuidString)")
@@ -24,6 +31,10 @@ final class Sandbox: @unchecked Sendable {
     deinit { try? FileManager.default.removeItem(at: home) }
 
     var restarts: Int { lock.withLock { _restarts } }
+    var unregistered: [URL] { lock.withLock { _unregistered } }
+
+    /// Pretend macOS has the helper registered at `url`.
+    func register(_ url: URL?) { lock.withLock { _registered = url } }
 
     var hooks: SystemHooks {
         SystemHooks(
@@ -33,7 +44,10 @@ final class Sandbox: @unchecked Sendable {
                     _restarts += 1
                 }
             },
-            registerHelper: { [self] url in lock.withLock { _registered = url }; return true },
+            registerHelper: { [self] url in
+                lock.withLock { if !registrationHasNoEffect { _registered = url } }
+                return true
+            },
             registeredHelper: { [self] in lock.withLock { _registered } },
             wait: { _ in },
             setDefault: { [paths] bundleID, uti in
@@ -42,24 +56,47 @@ final class Sandbox: @unchecked Sendable {
                 let key = HandlerKey.type(uti)
                 let others = try store.readFromDisk().filter { $0.key != key }
                 try store.write(others + [HandlerEntry.make(key, roleAll: bundleID)])
+            },
+            unregister: { [self] url in
+                lock.withLock {
+                    _unregistered.append(url)
+                    if let r = _registered, r.path == url.path { _registered = nil }
+                }
+                return true
             })
     }
 
-    /// Resolver that reads the sandbox plist: an entry's RoleAll wins, otherwise "com.apple.textedit".
+    /// Resolver that reads the sandbox plist: an entry's RoleAll wins (unless that app was deleted),
+    /// otherwise `macOSDefault`.
     var resolver: AppResolver {
         let store = HandlerStore(paths: paths)
-        return { urls in
+        return { [self] urls in
             let entries = (try? store.readFromDisk()) ?? []
+            let (fallback, deleted) = lock.withLock { (macOSDefault, deletedApps) }
             return urls.map { url in
                 let ext = url.pathExtension.lowercased()
                 let key: HandlerKey = ext.isEmpty ? Desired.noExtensionKey : (TypeResolver.key(for: ext) ?? .fileExtension(ext))
-                return Planner.matches(key, in: entries).first?.roleAll ?? "com.apple.textedit"
+                guard let app = Planner.matches(key, in: entries).first?.roleAll?.lowercased(), !deleted.contains(app)
+                else { return fallback }
+                return app
             }
         }
     }
 
+    /// No real waiting in tests (review 2, B14).
     func engine(helper: URL? = nil) -> Engine {
-        Engine(paths: paths, helperAppURL: helper, resolver: resolver, hooks: hooks)
+        var e = Engine(paths: paths, helperAppURL: helper, resolver: resolver, hooks: hooks)
+        e.verifyTimeout = 0
+        e.restoreCheckTimeout = 0
+        e.helperRegistrationWait = 0
+        return e
+    }
+
+    /// A helper inside a fake FileRouter.app in the sandbox (exists on disk).
+    func makeHelper(at relative: String = "Apps/FileRouter.app") throws -> URL {
+        let url = home.appending(path: relative).appending(path: "Contents/Helpers/FileRouter Helper.app")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
     }
 
     func seed(_ entries: [HandlerEntry]) throws {

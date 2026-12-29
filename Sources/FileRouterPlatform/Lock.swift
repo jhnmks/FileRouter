@@ -1,7 +1,8 @@
+import FileRouterCore
 import Darwin
 import Foundation
 
-public enum LockError: Error, CustomStringConvertible {
+public enum LockError: FileRouterError {
     case busy
     case cannotOpen(errno: Int32)
 

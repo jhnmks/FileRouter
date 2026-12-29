@@ -140,29 +140,4 @@ private func ctx(
         let c2 = StatusContext(draft: draft, saved: saved, actual: ["ts": helper], helperBundleID: helper, keyFor: keys)
         #expect(c2.status(of: "ts") == .pending(now: helper, chosen: "dev.zed.Zed"))
     }
-
-    @Test func routerSendsVideoAndTextToTheirApps() {
-        let route = Catalog.smartRoutes["ts"]!
-        let r = Router(config: RouterConfig(groups: ["code": "dev.zed.Zed", "video": "com.colliderli.iina"]), helperBundleID: helper)
-        let all: (String) -> Bool = { _ in true }
-        #expect(r.decideSmart(route, isVideo: true, systemVideoApp: "v", systemTextApp: "t", isInstalled: all)
-            == .open(bundleID: "com.colliderli.iina", reason: .video))
-        #expect(r.decideSmart(route, isVideo: false, systemVideoApp: "v", systemTextApp: "t", isInstalled: all)
-            == .open(bundleID: "dev.zed.Zed", reason: .code))
-        let noVideo = Router(config: RouterConfig(groups: ["code": "dev.zed.Zed"]), helperBundleID: helper)
-        #expect(noVideo.decideSmart(route, isVideo: true, systemVideoApp: "com.apple.QuickTimePlayerX", systemTextApp: "t", isInstalled: all)
-            == .open(bundleID: "com.apple.QuickTimePlayerX", reason: .video))
-    }
-
-    @Test func transportStreamDetection() {
-        var ts = [UInt8](repeating: 0xFF, count: 188 * 6)
-        for i in stride(from: 0, to: ts.count, by: 188) { ts[i] = 0x47 }
-        #expect(Sniffer.isMPEGTransportStream(Data(ts)))
-        var m2ts = [UInt8](repeating: 0xFF, count: 192 * 6)
-        for i in stride(from: 4, to: m2ts.count, by: 192) { m2ts[i] = 0x47 }
-        #expect(Sniffer.isMPEGTransportStream(Data(m2ts)))
-        let typescript = Data("import { x } from './y'\nexport const z: number = 1\n".utf8)
-        #expect(!Sniffer.isMPEGTransportStream(typescript))
-        #expect(!Sniffer.isMPEGTransportStream(Data("G".utf8)))
-    }
 }

@@ -52,6 +52,10 @@ enum ReadCommands {
         if let pending = records.last(where: \.needsRecovery) {
             warn("the change from \(pending.date) didn't finish. Run `filerouter finish` or `filerouter undo`.")
         }
+        print("   types using FileRouter Helper: \(Identity.keysUsingHelper(disk).map { TypeResolver.label(for: $0) }.joined(separator: ", ").nonEmpty ?? "none")")
+        if let cleared = ApplyCommands.engine().clearedChoices() {
+            warn("your choices were cleared on \(cleared.record.date) (by Stop Managing All Types, or by FileRouter 1.3 while uninstalling). Open FileRouter to restore them.")
+        }
     }
 
     static func list(filter: String?) throws {

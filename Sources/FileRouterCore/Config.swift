@@ -46,6 +46,9 @@ public struct RouterConfig: Sendable, Equatable {
     /// Where the helper sends text files. nil: macOS's default app for plain text.
     public var helperEditor: String? { groups[Catalog.noExtensionID] ?? editor }
 
+    /// Any app chosen, or any extension set to Not Set.
+    public var hasChoices: Bool { !groups.isEmpty || !overrides.isEmpty || !excluded.isEmpty }
+
     /// Built-in extensions of a group plus the ones the user added, without duplicates.
     public func extensions(of group: TypeGroup) -> [String] {
         var seen = Set<String>()
@@ -106,6 +109,14 @@ public struct RouterConfig: Sendable, Equatable {
             var seen = Set<String>()
             let exts = list.compactMap { ext($0, "added extension") }.filter { seen.insert($0).inserted }
             if !exts.isEmpty { out.custom[key] = exts }
+        }
+        // Added by hand to a category although another one has it built in (for example .ts, which
+        // is in Source Code since 1.3). One type opens in one app, so the built-in one wins.
+        for group in Catalog.groups {
+            for e in out.custom[group.id] ?? [] {
+                guard let home = Catalog.groups.first(where: { $0.id != group.id && $0.extensions.contains(e) }) else { continue }
+                issues.append(".\(e) is added to \(group.title), but it's already in \(home.title) and follows that category. You can remove it from \(group.title).")
+            }
         }
         return (out, issues)
     }
