@@ -37,7 +37,24 @@ struct GuideSheet: View {
                         Legend(icon: "cursorarrow.click.2", tint: .accentColor, title: "From Finder", text: "Right-click a file › Services › Always Open This Kind With…. This window opens with a small sheet where you pick the app and review just that change.")
                         Legend(icon: "clock.arrow.circlepath", tint: .accentColor, title: "History", text: "The last 50 changes FileRouter finished and the last 20 snapshots. Undo Back to Here reverses a change and everything newer in one go.")
                         Legend(icon: "chevron.left.forwardslash.chevron.right", tint: .accentColor, title: ".ts files", text: "TypeScript and video share .ts. Once Source Code has an app and .ts follows that category, FileRouter checks each file: video opens in your Video app, TypeScript in your Source Code app.")
-                        Legend(icon: "trash", tint: .accentColor, title: "Uninstall", text: "More › Uninstall FileRouter… puts the file types FileRouter manages back to how they were, then removes the app. Types another app changed since are left alone. Don't just drag it to the Trash.")
+                        Legend(icon: "trash", tint: .accentColor, title: "Uninstall", text: "More › Uninstall FileRouter… puts the file types FileRouter manages back to how they were, then removes the app. Types another app changed since are left alone. Don't just drag it to the Trash. Installed with Homebrew? See below.")
+                    }
+                    GuideSection(title: "Homebrew", symbol: "mug") {
+                        Paragraph("You can install and update FileRouter with Homebrew. Homebrew replaces or deletes the app, so FileRouter first puts your file types back. That way no file is ever left pointing at an app that's gone.")
+                        Legend(icon: "arrow.down.circle", tint: .accentColor, title: "Install", text: "Run this in Terminal:")
+                        Command("brew install --cask jhnmks/tap/filerouter")
+                        Paragraph("FileRouter isn't notarized yet. The first time you open it, macOS blocks it: click Done, then open System Settings › Privacy & Security and click Open Anyway.")
+                        Legend(icon: "arrow.triangle.2.circlepath", tint: .accentColor, title: "Update", text: "Homebrew updates FileRouter like any other app:")
+                        Command("brew upgrade --cask filerouter")
+                        Paragraph("Before the old copy goes, your file types go back to how they were before FileRouter. Your choices are kept. Open FileRouter afterwards: a bar says it was updated. Click Review and Apply to set your file types again. macOS may ask you to click Open Anyway once more.")
+                        Legend(icon: "trash", tint: .accentColor, title: "Uninstall", text: "Use Homebrew, not the Trash:")
+                        Command("brew uninstall --cask filerouter")
+                        Paragraph("Your file types go back first, then the app is removed. Types another app changed since are left alone. Your choices stay in ~/.config/filerouter, so reinstalling shows them again.")
+                        Paragraph("To also delete your choices, FileRouter's history and its preferences:")
+                        Command("brew uninstall --zap --cask filerouter")
+                        Legend(icon: "hand.raised", tint: .orange, title: "If Homebrew stops", text: "If a file type would still open with FileRouter Helper, Homebrew stops and FileRouter stays installed, so nothing breaks. The message says why. Open FileRouter, finish or undo what it shows, then run the command again.")
+                        Legend(icon: "square.and.arrow.up.on.square", tint: .secondary, title: "Uninstalled from the app instead?", text: "If you used More › Uninstall FileRouter…, Homebrew still thinks FileRouter is installed. Run brew uninstall --cask filerouter afterwards to tidy that up. It's safe: there's nothing left to put back.")
+                        Legend(icon: "xmark.octagon", tint: .secondary, title: "No need to quit first", text: "Homebrew asks FileRouter to quit by itself. If FileRouter is in the middle of applying a change, that change finishes first.")
                     }
                     GuideSection(title: "Good to Know", symbol: "lightbulb") {
                         Legend(icon: "photo.on.rectangle", tint: .secondary, title: "Finder icons can lag behind", text: "Files open in the new app right away, but Finder may keep old icons until you log out. Try More > Refresh File Icons.")
@@ -131,6 +148,23 @@ private struct Legend: View {
                 Text(text).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+/// A Terminal command, selectable so it can be copied.
+private struct Command: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .font(.callout.monospaced())
+            .textSelection(.enabled)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .padding(.leading, 36)
     }
 }
 
